@@ -1,5 +1,5 @@
-const CACHE_NAME = 'performance-yunduan-webapp-v31.16-trend-pool';
-const ASSETS = ['./', './index.html', './styles.css', './cloud-config.js', './app.js', './manifest.webmanifest', './icon.svg', './version-v31.16.txt'];
+const CACHE_NAME = 'performance-yunduan-webapp-v31.20-syncsafe';
+const ASSETS = ['./', './index.html', './styles.css', './cloud-config.js', './app.js', './manifest.webmanifest', './icon.svg', './version-v31.20.txt'];
 self.addEventListener('install', event => {
   event.waitUntil(caches.open(CACHE_NAME).then(cache => cache.addAll(ASSETS)));
   self.skipWaiting();

@@ -6,7 +6,7 @@ const DEVICE_KEY = 'bank-performance-yunduan-device-v1';
 const PENDING_SESSION_RELEASE_KEY = 'bank-performance-yunduan-pending-session-release-v1';
 const REMOTE_SESSION_TTL_MS = 30 * 60 * 1000;
 const REMOTE_SESSION_TOUCH_INTERVAL_MS = 8 * 60 * 1000;
-const APP_VERSION = '31.16';
+const APP_VERSION = '31.20';
 const RECORD_DRAFT_KEY = 'bank-performance-record-draft-v31';
 const IN_MINIPROGRAM = (() => { try { return /miniProgram/i.test(navigator.userAgent || '') || window.__wxjs_environment === 'miniprogram'; } catch { return false; } })();
 try {
@@ -55,6 +55,7 @@ const defaultData = () => {
     coreSummaries: [],
     performanceManager: { staff: [], types: [], updatedAt: '' },
     typePools: {},
+    units: [],
     updatedAt: now
   };
 };
@@ -67,6 +68,9 @@ let remoteSha = '';
 let syncMeta = loadSyncMeta();
 let syncTimer = null;
 let syncInFlight = false;
+let localRev = 0;            // 本机数据每被用户修改一次加 1：用来发现“同步进行中又有新修改”
+let syncQueued = false;      // 同步进行中又有新修改时，结束后立刻补传一次
+let syncRetryCount = 0, syncRetryTimer = null, syncSnackTimer = null;
 let accountSessionOperation = null;
 let managerUnlockedFor = '';
 let managerUnlockedHash = '';
@@ -264,7 +268,7 @@ function orderedManagerTxtSummary(records) {
   return [...totals.values()].sort((a,b)=>(Number(a.type.sortOrder||999999)-Number(b.type.sortOrder||999999)) || String(a.type.name).localeCompare(String(b.type.name),'zh-CN'));
 }
 function reviewQueueTpl() {
-  const pending = (state.records||[]).filter(r=>r.reviewStatus==='pending');
+  const pending = (state.records||[]).filter(r=>r.reviewStatus==='pending' && (isSuperAdmin() || inManagedScope(r.memberId)));
   return pending.length ? `<p class="muted">${pending.length} 笔待审核。审核通过后才计入日报、月报和导出。</p><div class="list">${pending.map(r=>{
     const type=typeById(r.typeId), member=memberById(r.memberId);
     return `<div class="item"><div><strong>${safeHtml(member?.name||'未知人员')} · ${safeHtml(type?.name||'未知类型')}</strong><div class="item-sub">${safeHtml(r.date)} · 数量 ${safeHtml(r.value)} · ${safeHtml(r.remark||'')}</div></div><div class="row wrap"><button class="soft small" data-review="${r.id}" data-decision="approved">通过</button><button class="danger small" data-review="${r.id}" data-decision="rejected">驳回</button></div></div>`;
@@ -283,7 +287,8 @@ function managerTpl() {
  <section class="card"><div class="section-title"><h2>生成本月汇总 XLSX</h2><span class="pill">单次选择</span></div>
  <div class="field"><label>统计月份</label><input id="managerMonth" type="month" value="${monthStr()}"></div>
  <label class="manager-check"><input id="managerApply" type="checkbox" checked> 本次使用业绩管家设置（不影响下次）</label>
- <button id="managerCloudExport" class="primary full">读取云端全员数据并生成 Excel</button>
+ ${isSuperAdmin() ? `<div class="field"><label>统计单位（一级管理员可选）</label><select id="managerUnit">${unitFilterOptionsHtml(window.__managerUnit || 'all')}</select><small class="muted">选择“全部单位”可调取所有单位数据，也可只调取某一个单位或“未分配单位”。</small></div>` : `<div class="field"><label>统计范围</label><div class="scope-note">仅可调取本单位数据：<strong>${safeHtml(normalizeUnitCode(currentUser()?.unitCode) ? unitLabel(currentUser().unitCode) : '未分配单位')}</strong></div></div>`}
+ <button id="managerCloudExport" class="primary full">${managerExportButtonText()}</button>
  <div class="field"><label>导入员工 TXT 文件（可多选）</label><input id="managerTxtFiles" type="file" accept=".txt,text/plain" multiple></div>
  <p class="muted">格式：首行“姓名：张三”；后续每行“业绩类型，数量”或“业绩类型#数量”。自动跳过空行及“业绩：”。不修改任何员工原始记录。</p>
  <button id="managerTxtExport" class="soft full">导入 TXT 并生成 Excel</button><p class="muted" id="managerImportStatus"></p></section>`;
@@ -334,7 +339,7 @@ function parsePerformanceTxt(content, filename='') {
 function exportManagerData(month, apply, raw, filename, source = state) {
  const {members,types,totals,ignored}=managerMonthData(month,apply,raw,source);
  if(!members.length||!types.length) {showToast('需要先设置人员和业绩类型，或取消管家设置使用原始人员类型');return;}
- downloadBlob(filename,buildMonthlySummaryXlsx(month,members,types,totals,false,!isAdmin()));
+ downloadBlob(filename,buildMonthlySummaryXlsx(month,members,types,totals,false,!isManager()));
  showToast(`已生成 Excel：${members.length} 人，${types.length} 类；${ignored.length} 笔未匹配项目未入表`);
 }
 // Manager reporting deliberately uses the original split documents.  The normal
@@ -368,8 +373,26 @@ function managerSnapshotFromDocuments(bundle) {
    }
  }
  if (unresolved.size) throw new Error('存在无法识别名称的业绩类型 ID：' + [...unresolved].slice(0,8).join('、'));
- return { records, members, types, performanceManager: normalizeManager(pub.performanceManager),
+ return { records, members, types, users: (pub.users || []).filter(u => u && u.id), performanceManager: normalizeManager(pub.performanceManager),
    fileCount: docs.length, originalCount: docs.reduce((n,d)=>n+d.records.length,0) };
+}
+function snapshotMemberUnit(snapshot, memberId) {
+  const u = (snapshot.users || []).find(x => x.memberId === memberId);
+  if (u) return normalizeUnitCode(u.unitCode);
+  const m = (snapshot.members || []).find(x => x.id === memberId);
+  return normalizeUnitCode(m?.unitCode);
+}
+// 业绩管家 / 数据工具的取数范围：一级管理员可选单位（或全部）；二级管理员和单位普通人员只能取本单位；工具里的普通员工只能取本人
+function managerUnitScope(scope) {
+  const user = currentUser();
+  if (scope === 'self') return { self: true, unit: null, label: '本人数据' };
+  if (isSuperAdmin(user)) {
+    const v = document.getElementById('managerUnit')?.value || document.getElementById('toolUnit')?.value || 'all';
+    if (v === 'all') return { unit: null, label: '全部单位', tag: '全部单位' };
+    return { unit: v, label: v === UNIT_NONE ? '未分配单位' : unitLabel(v), tag: v === UNIT_NONE ? '未分配单位' : v };
+  }
+  const code = normalizeUnitCode(user?.unitCode);
+  return { unit: code || UNIT_NONE, label: code ? unitLabel(code) : '未分配单位', tag: code || '未分配单位' };
 }
 function managerRecordMonth(value) {
  const s = String(value ?? '').trim();
@@ -396,41 +419,53 @@ function managerCloudAudit(records, month) {
  return {inMonth,approved,undated,months:[...months].sort((a,b)=>b[0].localeCompare(a[0])),statuses:[...statuses]};
 }
 async function exportManagerCloud(scope = 'all') {
- // Click handlers may supply a MouseEvent; only explicit 'self' may restrict results.
- scope = scope === 'self' ? 'self' : 'all';
- if (!requireAuth()) return;
- if (scope === 'all' && !isAdmin() && (page !== 'manager' || managerUnlockedFor !== currentUser()?.id || managerUnlockedHash !== managerConfig().accessCodeHash)) {
-   showToast('请先验证管家口令进入业绩管家'); return;
- }
- if (!cloudReady() || navigator.onLine === false) { showToast('全员汇总需要联网读取云端所有员工数据'); return; }
- const apply = !!document.getElementById('useManagerOneTime')?.checked || !!document.getElementById('managerApply')?.checked;
- const month = document.getElementById('managerMonth')?.value || window.__selectedMonth || monthStr();
- const btn = document.getElementById('managerCloudExport');
- if (btn) { btn.disabled = true; btn.textContent = '正在核对云端员工记录…'; }
- try {
-   if (!(await ensureCurrentAccountSession({ touch: true, showMessage: true }))) return;
-   const bundle = await fetchRemoteBundle(currentUser(), true);
-   if (!bundle) throw new Error('云端分文件目录不存在');
-   const snapshot = managerSnapshotFromDocuments(bundle);
-   const audit = managerCloudAudit(snapshot.records, month);
-   const raw = validRecords(snapshot.records).filter(r => managerRecordMonth(r.date) === month &&
-     (scope === 'all' || r.memberId === currentUser()?.memberId));
-   const months = audit.months.map(([m,n])=>`${m}：${n}笔`).join('，') || '无有效日期';
-   const statuses = audit.statuses.map(([k,n])=>`${k}：${n}笔`).join('，') || '无';
-   const summary = `读取 ${snapshot.fileCount} 个文件，原始 ${snapshot.originalCount} 笔，保留 ${snapshot.records.length} 笔；${month} 共 ${audit.inMonth} 笔，审核有效 ${raw.length} 笔。云端月份分布：${months}。本月审核状态：${statuses}。无法识别日期 ${audit.undated} 笔。`;
-   const status = document.getElementById('managerImportStatus');
-   if (status) status.textContent = summary;
-   if (!raw.length) {
-     showToast(`本月有效记录为 0，已停止导出。请查看页面下方的月份与审核状态诊断。`);
-     return;
-   }
-   exportManagerData(month, apply, raw, `${month}_业绩管家全员汇总.xlsx`, snapshot);
-   showToast(`已核对：${month} 共 ${audit.inMonth} 笔，审核有效 ${raw.length} 笔`);
- } catch (err) { console.error(err); showToast('全员数据读取失败：' + String(err?.message || err).slice(0,160)); }
- finally { if (btn) { btn.disabled = false; btn.textContent = '读取云端全员数据并生成 Excel'; } }
+  // Click handlers may supply a MouseEvent; only explicit 'self' / 'unit' may restrict results.
+  scope = scope === 'self' ? 'self' : (scope === 'unit' ? 'unit' : 'all');
+  if (!requireAuth()) return;
+  if (scope === 'all' && !isSuperAdmin() && (page !== 'manager' || managerUnlockedFor !== currentUser()?.id || managerUnlockedHash !== managerConfig().accessCodeHash)) {
+    showToast('请先验证管家口令进入业绩管家'); return;
+  }
+  if (!cloudReady() || navigator.onLine === false) { showToast('汇总需要联网读取云端数据'); return; }
+  const apply = !!document.getElementById('useManagerOneTime')?.checked || !!document.getElementById('managerApply')?.checked;
+  const month = document.getElementById('managerMonth')?.value || document.getElementById('toolMonth')?.value || window.__selectedMonth || monthStr();
+  const sc = managerUnitScope(scope);
+  const btn = document.getElementById('managerCloudExport');
+  if (btn) { btn.disabled = true; btn.textContent = '正在核对云端员工记录…'; }
+  try {
+    if (!(await ensureCurrentAccountSession({ touch: true, showMessage: true }))) return;
+    const bundle = await fetchRemoteBundle(currentUser(), true);
+    if (!bundle) throw new Error('云端分文件目录不存在');
+    const snapshot = managerSnapshotFromDocuments(bundle);
+    const me = currentUser();
+    const inScope = r => sc.self ? r.memberId === me?.memberId
+      : (sc.unit === null ? true : (sc.unit === UNIT_NONE ? !snapshotMemberUnit(snapshot, r.memberId) : snapshotMemberUnit(snapshot, r.memberId) === sc.unit));
+    const scopedAll = snapshot.records.filter(inScope);
+    const audit = managerCloudAudit(scopedAll, month);
+    const raw = validRecords(scopedAll).filter(r => managerRecordMonth(r.date) === month);
+    // 人员名单只保留本范围内的成员，避免带出其他单位的姓名
+    const names = new Set(snapshot.members.filter(m => sc.self ? m.id === me?.memberId : (sc.unit === null ? true : (sc.unit === UNIT_NONE ? !snapshotMemberUnit(snapshot, m.id) : snapshotMemberUnit(snapshot, m.id) === sc.unit))).map(m => String(m.name || '').trim()));
+    const scoped = (sc.unit === null && !sc.self) ? snapshot : { ...snapshot, performanceManager: { ...snapshot.performanceManager, staff: (snapshot.performanceManager.staff || []).filter(n => names.has(String(n).trim())) } };
+    const months = audit.months.map(([m,n])=>`${m}：${n}笔`).join('，') || '无有效日期';
+    const statuses = audit.statuses.map(([k,n])=>`${k}：${n}笔`).join('，') || '无';
+    const globalPart = (sc.unit === null && !sc.self) ? `读取 ${snapshot.fileCount} 个文件，原始 ${snapshot.originalCount} 笔，保留 ${snapshot.records.length} 笔；` : '';
+    const summary = `统计范围：${sc.label}。${globalPart}${month} 共 ${audit.inMonth} 笔，审核有效 ${raw.length} 笔。云端月份分布：${months}。本月审核状态：${statuses}。无法识别日期 ${audit.undated} 笔。`;
+    const status = document.getElementById('managerImportStatus');
+    if (status) status.textContent = summary;
+    if (!raw.length) {
+      showToast(`${sc.label} ${month} 有效记录为 0，已停止导出。请查看页面下方的月份与审核状态诊断。`);
+      return;
+    }
+    const tag = sc.self ? '个人' : (sc.unit === null ? '全员' : sc.tag);
+    exportManagerData(month, apply, raw, `${month}_业绩管家${tag}汇总.xlsx`, scoped);
+    showToast(`已核对：${sc.label} ${month} 共 ${audit.inMonth} 笔，审核有效 ${raw.length} 笔`);
+  } catch (err) { console.error(err); showToast('数据读取失败：' + String(err?.message || err).slice(0,160)); }
+  finally { if (btn) { btn.disabled = false; btn.textContent = managerExportButtonText(); } }
 }
+function managerExportButtonText() { return isSuperAdmin() ? '读取云端数据并生成 Excel' : '读取本单位云端数据并生成 Excel'; }
 
 function bindManagerPage() {
+ const managerUnitSelect = document.getElementById('managerUnit');
+ if (managerUnitSelect) { managerUnitSelect.onchange = () => { window.__managerUnit = managerUnitSelect.value; }; enhanceSelectControl(managerUnitSelect, { icon: '单', wideMenu: true, menuLabel: '选择统计单位' }); }
  const back=document.getElementById('backManagerBtn'); if(back)back.onclick=()=>{page='settings';render();};
  const codeForm=document.getElementById('managerCodeForm');
  if(codeForm)codeForm.onsubmit=async e=>{
@@ -481,6 +516,7 @@ let quickToolPanelOpen = false;
 // ===================== 我的关注 =====================
 function favoriteCatalog() {
   const admin = isAdmin();
+  const manager = isManager();
   const toolsTitle = admin ? '数据工具（全部数据）' : '数据工具（仅本人数据）';
   const g = (pg, label, items) => ({ page: pg, label, items: items.filter(Boolean).map(i => ({ key: `${pg}:${i.id || ''}`, title: i.title, desc: i.desc || '' })).map(i => ({ ...i, page: pg })) });
   return [
@@ -495,7 +531,8 @@ function favoriteCatalog() {
       { id: 'overview', title: '日报概览', desc: '选择日期和成员并查看关键数字' },
       { id: 'types', title: '各项业绩汇总', desc: '各类型当天数量与总价' },
       { id: 'textsummary', title: '日报文本汇总', desc: '生成可直接复制的当日业绩文本' },
-      admin && { id: 'members', title: '成员价格明细', desc: '每位成员当天业绩明细' },
+      manager && { id: 'members', title: '成员价格明细', desc: '每位成员当天业绩明细' },
+      admin && { id: 'units', title: '单位汇总', desc: '按单位对比当天业绩' },
       { id: 'details', title: '当天记录明细', desc: '查看或删除原始记录' }
     ]),
     g('month', '月报', [
@@ -504,7 +541,8 @@ function favoriteCatalog() {
       { id: 'distribution', title: '业绩占比分布', desc: '各项业绩占当月总价格的比例' },
       { id: 'trend', title: '单项每日趋势', desc: '某一业绩类型每日变化' },
       { id: 'summary', title: '单项业绩汇总', desc: '每种业绩数量与总价' },
-      admin && { id: 'members', title: '成员月度明细', desc: '每位成员月度价格明细' }
+      manager && { id: 'members', title: '成员月度明细', desc: '每位成员月度价格明细' },
+      admin && { id: 'units', title: '单位汇总', desc: '按单位对比本月业绩' }
     ]),
     g('settings', '我的', [
       { id: 'account', title: '账号与密码', desc: '查看账号、修改密码或退出' },
@@ -512,12 +550,13 @@ function favoriteCatalog() {
       { id: 'amount', title: '金额显示权限', desc: '金额可见范围' },
       admin && { id: 'cloud', title: '统一云端配置', desc: '修改全公司数据存储位置' },
       admin && { id: 'registration', title: '注册校验码', desc: '修改新用户注册校验码' },
-      admin && { id: 'users', title: '用户账号管理', desc: '重置密码、角色和账号状态' },
-      admin && { id: 'members', title: '成员管理', desc: '新增或维护成员资料' },
+      admin && { id: 'units', title: '单位管理', desc: '设置单位编号，查看各单位人员' },
+      manager && { id: 'users', title: admin ? '用户账号管理' : '本单位人员管理', desc: '分配单位、角色、重置密码和账号状态' },
+      manager && { id: 'members', title: '成员管理', desc: '新增或维护成员资料' },
       { id: 'typepool', title: '业绩类型池', desc: '挑选我的常用业绩类型' },
       { id: 'types', title: admin ? '业绩类型与定价' : '我的业绩类型', desc: admin ? '定价并将个人类别转为公共类别' : '新增和查看个人可用类别' },
       admin && { id: 'core', title: '核心汇总管理', desc: '维护首页核心汇总大类' },
-      admin && { id: 'reviews', title: '业绩二次审核', desc: '审核待生效的业绩记录' },
+      manager && { id: 'reviews', title: '业绩二次审核', desc: '审核待生效的业绩记录' },
       { id: 'reminder', title: '每日录入提醒', desc: '设置每天晚上的提醒时间' },
       { id: 'tools', title: toolsTitle, desc: '导出数据或清理记录' },
       { id: 'about', title: '关于该应用程序', desc: '版本信息和使用说明' }
@@ -906,11 +945,11 @@ function amountVisibilityMode() {
   return ['all', 'own', 'hidden'].includes(mode) ? mode : 'all';
 }
 function canViewAnyAmount(user = currentUser()) {
-  return !!user && (isAdmin(user) || amountVisibilityMode() !== 'hidden');
+  return !!user && (isManager(user) || amountVisibilityMode() !== 'hidden');
 }
 function canViewAmountForMember(memberId, user = currentUser()) {
   if (!user) return false;
-  if (isAdmin(user)) return true;
+  if (isSuperAdmin(user) || (isUnitAdmin(user) && inManagedScope(memberId, user))) return true;
   const mode = amountVisibilityMode();
   if (mode === 'all') return true;
   if (mode === 'own') return memberId === user.memberId;
@@ -918,7 +957,8 @@ function canViewAmountForMember(memberId, user = currentUser()) {
 }
 function canViewAggregateAmounts(records = [], user = currentUser()) {
   if (!user) return false;
-  if (isAdmin(user)) return true;
+  if (isSuperAdmin(user)) return true;
+  if (isUnitAdmin(user) && (records || []).every(r => inManagedScope(r.memberId, user))) return true;
   const mode = amountVisibilityMode();
   if (mode === 'all') return true;
   if (mode === 'hidden') return false;
@@ -969,6 +1009,7 @@ function typesForMember(memberId, includeInactive = false) {
 }
 function visibleTypes(user = currentUser()) {
   if (!user) return [];
+  if (isUnitAdmin(user)) { const ids = new Set(managedMembers(user).map(m => m.id)); return (state.types || []).filter(t => t.active !== false && (isGlobalType(t) || ids.has(typeOwnerId(t)))).slice().sort((a, b) => (isGlobalType(a) === isGlobalType(b) ? 0 : isGlobalType(a) ? -1 : 1) || Number(a.sortOrder || 0) - Number(b.sortOrder || 0)); }
   if (isAdmin(user)) return (state.types || []).filter(t => t.active !== false).slice().sort((a, b) => (isGlobalType(a) === isGlobalType(b) ? 0 : isGlobalType(a) ? -1 : 1) || Number(a.sortOrder || 0) - Number(b.sortOrder || 0));
   return typesForMember(user.memberId);
 }
@@ -1055,6 +1096,7 @@ function scheduleAutoSync(delay = 1800) {
   syncTimer = setTimeout(() => pushToYunduan(false), delay);
 }
 function saveLocal(markDirty = true) {
+  if (markDirty) localRev++;
   state.updatedAt = new Date().toISOString();
   localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
   if (markDirty && currentUser()) {
@@ -1144,6 +1186,89 @@ function currentUser() {
   return user || null;
 }
 function isAdmin(user = currentUser()) { return !!user && user.role === 'admin'; }
+// ===================== v31.17 单位管理 =====================
+// 一级管理员(role=admin，总管理员) > 二级管理员(role=unit_admin，单位管理员) > 普通用户(role=user)
+const UNIT_NONE = '__none__';
+function normalizeUnitCode(v) { return String(v ?? '').trim().replace(/\s+/g, '').toUpperCase(); }
+function validUnitCode(code) { return /^[A-Z0-9_-]{1,20}$/.test(String(code || '')); }
+function isSuperAdmin(user = currentUser()) { return !!user && user.role === 'admin'; }
+function isUnitAdmin(user = currentUser()) { return !!user && user.role === 'unit_admin' && !!normalizeUnitCode(user.unitCode); }
+function isManager(user = currentUser()) { return isSuperAdmin(user) || isUnitAdmin(user); }
+function roleLabel(role) { return role === 'admin' ? '一级管理员' : role === 'unit_admin' ? '二级管理员' : '普通用户'; }
+function activeUnits() { return (state.units || []).filter(u => !u.deletedAt).slice().sort((a, b) => String(a.code).localeCompare(String(b.code), 'zh-CN')); }
+function unitByCode(code) { const c = normalizeUnitCode(code); return c ? (state.units || []).find(u => u.code === c && !u.deletedAt) || null : null; }
+function unitLabel(code) {
+  const c = normalizeUnitCode(code);
+  if (!c) return '未分配单位';
+  const u = unitByCode(c);
+  return u && u.name ? `${c} ${u.name}` : c;
+}
+function memberUnitCode(memberId) {
+  const u = (state.users || []).find(x => x.memberId === memberId);
+  if (u) return normalizeUnitCode(u.unitCode);
+  const m = (state.members || []).find(x => x.id === memberId);
+  return normalizeUnitCode(m?.unitCode);
+}
+function managedMembers(user = currentUser()) {
+  if (!user) return [];
+  if (isSuperAdmin(user)) return state.members || [];
+  if (isUnitAdmin(user)) { const code = normalizeUnitCode(user.unitCode); return (state.members || []).filter(m => memberUnitCode(m.id) === code); }
+  return (state.members || []).filter(m => m.id === user.memberId);
+}
+function inManagedScope(memberId, user = currentUser()) { return managedMembers(user).some(m => m.id === memberId); }
+function currentUnitFilter() {
+  const user = currentUser();
+  if (isUnitAdmin(user)) return normalizeUnitCode(user.unitCode);
+  if (!isSuperAdmin(user)) return 'all';
+  const f = window.__unitFilter || 'all';
+  return f === 'all' || f === UNIT_NONE || unitByCode(f) ? f : 'all';
+}
+function reportMembers(user = currentUser()) {
+  let list = managedMembers(user);
+  if (isSuperAdmin(user)) {
+    const f = currentUnitFilter();
+    if (f !== 'all') list = list.filter(m => (f === UNIT_NONE ? !memberUnitCode(m.id) : memberUnitCode(m.id) === f));
+  }
+  return list;
+}
+function defaultRecordMemberId(user = currentUser()) {
+  const list = managedMembers(user);
+  return list.some(m => m.id === user?.memberId) ? user.memberId : (list[0]?.id || user?.memberId || '');
+}
+function canManageUser(target, user = currentUser()) {
+  if (!user || !target) return false;
+  if (isSuperAdmin(user)) return true;
+  return isUnitAdmin(user) && target.id !== user.id && target.role === 'user' && normalizeUnitCode(target.unitCode) === normalizeUnitCode(user.unitCode);
+}
+function unitFilterOptionsHtml(value) {
+  const users = state.users || [];
+  const noneCount = users.filter(u => !normalizeUnitCode(u.unitCode) && u.role !== 'admin').length;
+  return `<option value="all" ${value === 'all' ? 'selected' : ''}>全部单位</option>${activeUnits().map(u => `<option value="${safeHtml(u.code)}" ${value === u.code ? 'selected' : ''}>${safeHtml(unitLabel(u.code))}</option>`).join('')}${noneCount || value === UNIT_NONE ? `<option value="${UNIT_NONE}" ${value === UNIT_NONE ? 'selected' : ''}>未分配单位</option>` : ''}`;
+}
+function unitFilterSelectTpl(id) {
+  return `<select id="${id}" class="compact-select" data-unit-filter>${unitFilterOptionsHtml(currentUnitFilter())}</select>`;
+}
+function unitAssignOptionsHtml(value) {
+  const cur = normalizeUnitCode(value);
+  const list = activeUnits();
+  const extra = cur && !list.some(u => u.code === cur) ? `<option value="${safeHtml(cur)}" selected>${safeHtml(cur)}（未登记）</option>` : '';
+  return `<option value="" ${cur ? '' : 'selected'}>未分配单位</option>${extra}${list.map(u => `<option value="${safeHtml(u.code)}" ${cur === u.code ? 'selected' : ''}>${safeHtml(unitLabel(u.code))}</option>`).join('')}`;
+}
+function setUserUnit(u, code) {
+  const now = new Date().toISOString();
+  u.unitCode = normalizeUnitCode(code); u.updatedAt = now;
+  const m = (state.members || []).find(x => x.id === u.memberId);
+  if (m) { m.unitCode = u.unitCode; m.updatedAt = now; }
+}
+function coreScopeRecords() {
+  // 核心汇总：一级管理员按单位筛选；二级管理员和已分配单位的用户只看本单位；未分配单位的老用户保持原来的全公司范围
+  const user = currentUser();
+  const all = validRecords(state.records);
+  if (!user) return [];
+  if (isSuperAdmin(user)) { const f = currentUnitFilter(); return f === 'all' ? all : all.filter(r => (f === UNIT_NONE ? !memberUnitCode(r.memberId) : memberUnitCode(r.memberId) === f)); }
+  const code = normalizeUnitCode(user.unitCode);
+  return code ? all.filter(r => memberUnitCode(r.memberId) === code) : all;
+}
 function requireAuth(message = '请先登录') {
   if (currentUser()) return true;
   page = 'auth';
@@ -1211,7 +1336,8 @@ function ensureUserMember(user) {
     state.members.push({
       id: user.memberId,
       name: user.displayName || user.username || '未命名用户',
-      role: user.role === 'admin' ? '管理员' : '成员',
+      role: user.role === 'admin' ? '管理员' : user.role === 'unit_admin' ? '单位管理员' : '成员',
+      unitCode: normalizeUnitCode(user.unitCode),
       active: true,
       createdAt: new Date().toISOString()
     });
@@ -1227,22 +1353,30 @@ function ensureDefaultMember() {
 }
 function canAccessRecord(r, user = currentUser()) {
   if (!user) return false;
-  return isAdmin(user) || r.memberId === user.memberId;
+  return isSuperAdmin(user) || r.memberId === user.memberId || (isUnitAdmin(user) && inManagedScope(r.memberId, user));
 }
 function accessibleRecords(records = state.records, user = currentUser()) {
   records = validRecords(records);
   if (!user) return [];
-  return isAdmin(user) ? records : records.filter(r => r.memberId === user.memberId);
+  if (isSuperAdmin(user)) return records;
+  if (isUnitAdmin(user)) { const ids = new Set(managedMembers(user).map(m => m.id)); return records.filter(r => ids.has(r.memberId)); }
+  return records.filter(r => r.memberId === user.memberId);
 }
 function currentMemberFilter() {
   const user = currentUser();
   if (!user) return 'none';
-  if (!isAdmin(user)) return user.memberId;
-  return window.__memberFilter || 'all';
+  if (!isManager(user)) return user.memberId;
+  const f = window.__memberFilter || 'all';
+  if (f !== 'all' && !reportMembers(user).some(m => m.id === f)) return 'all';
+  return f;
 }
 function filterByMember(records, memberId = currentMemberFilter()) {
   const recs = accessibleRecords(records);
-  if (isAdmin() && (!memberId || memberId === 'all')) return recs;
+  if (isManager() && (!memberId || memberId === 'all')) {
+    if (isSuperAdmin() && currentUnitFilter() === 'all') return recs;
+    const ids = new Set(reportMembers().map(m => m.id));
+    return recs.filter(r => ids.has(r.memberId));
+  }
   return recs.filter(r => r.memberId === memberId);
 }
 function dateRecords(date, memberId = currentMemberFilter()) {
@@ -1320,12 +1454,47 @@ function pricingHint(records) {
 function memberPricingBreakdown(records, periodText = '合计') {
   const members = memberSummary(records);
   if (!members.length) return '<div class="empty">暂无成员业绩数据</div>';
-  return `<div class="pricing-member-list">${members.map(x => {
+  const card = x => {
     const own = records.filter(r => r.memberId === x.member.id);
     const types = typeSummary(own);
+    const showAmt = canViewAmountForMember(x.member.id);
     return `<article class="pricing-member-card">
-      <div class="pricing-member-head"><div><strong>${safeHtml(x.member.name)}</strong><div class="muted">${safeHtml(x.member.role || '未设置岗位')} · ${x.count} 笔 · ${x.typeCount} 类</div></div><div class="price-total"><span>${periodText}总价</span><b>${money(x.totalPrice)}</b>${x.unpricedCount ? `<small>${x.unpricedCount} 笔待定价</small>` : ''}</div></div>
-      <div class="pricing-type-grid">${types.map(t => `<div class="pricing-type-row"><div><span class="dot" style="background:${t.type.color}"></span><strong>${safeHtml(t.type.name)}</strong><div class="item-sub">${formatValue(t.value, t.type.unit)} · 单价 ${priceLabel(t.type)}</div></div><div class="amount">${typePrice(t.type) === null ? '待定价' : money(t.totalPrice)}</div></div>`).join('')}</div>
+      <div class="pricing-member-head"><div><strong>${safeHtml(x.member.name)}</strong>${isSuperAdmin() ? ` <span class="pill mini unit-pill">${safeHtml(unitLabel(memberUnitCode(x.member.id)))}</span>` : ''}<div class="muted">${safeHtml(x.member.role || '未设置岗位')} · ${x.count} 笔 · ${x.typeCount} 类</div></div><div class="price-total"><span>${periodText}总价</span><b>${showAmt ? money(x.totalPrice) : hiddenAmountText()}</b>${showAmt && x.unpricedCount ? `<small>${x.unpricedCount} 笔待定价</small>` : ''}</div></div>
+      <div class="pricing-type-grid">${types.map(t => `<div class="pricing-type-row"><div><span class="dot" style="background:${t.type.color}"></span><strong>${safeHtml(t.type.name)}</strong><div class="item-sub">${formatValue(t.value, t.type.unit)}${showAmt ? ` · 单价 ${priceLabel(t.type)}` : ''}</div></div><div class="amount">${showAmt ? (typePrice(t.type) === null ? '待定价' : money(t.totalPrice)) : hiddenAmountText()}</div></div>`).join('')}</div>
+    </article>`;
+  };
+  if (isSuperAdmin() && currentUnitFilter() === 'all' && (activeUnits().length || members.some(x => !memberUnitCode(x.member.id)))) {
+    const groups = new Map();
+    members.forEach(x => { const c = memberUnitCode(x.member.id); if (!groups.has(c)) groups.set(c, []); groups.get(c).push(x); });
+    const order = [...activeUnits().map(u => u.code), ''];
+    const keys = [...groups.keys()].sort((a, b) => (order.indexOf(a) < 0 ? 999 : order.indexOf(a)) - (order.indexOf(b) < 0 ? 999 : order.indexOf(b)));
+    return `<div class="pricing-member-list">${keys.map(k => {
+      const list = groups.get(k);
+      const total = list.reduce((a, x) => a + x.totalPrice, 0);
+      return `<div class="unit-group-title"><strong>${safeHtml(unitLabel(k))}</strong><span>${list.length} 人 · ${list.reduce((a, x) => a + x.count, 0)} 笔 · 小计 ${money(total)}</span></div>${list.map(card).join('')}`;
+    }).join('')}</div>`;
+  }
+  return `<div class="pricing-member-list">${members.map(card).join('')}</div>`;
+}
+function unitSummaryTpl(records, periodText = '合计') {
+  const memberTotals = new Map();
+  managedMembers().filter(m => !(state.users || []).some(u => u.memberId === m.id && u.role === 'admin')).forEach(m => { const c = memberUnitCode(m.id); if (!memberTotals.has(c)) memberTotals.set(c, new Set()); memberTotals.get(c).add(m.id); });
+  const codes = new Set([...activeUnits().map(u => u.code), ...memberTotals.keys(), ...records.map(r => memberUnitCode(r.memberId))]);
+  const order = [...activeUnits().map(u => u.code), ''];
+  const rows = [...codes].sort((a, b) => (order.indexOf(a) < 0 ? 999 : order.indexOf(a)) - (order.indexOf(b) < 0 ? 999 : order.indexOf(b))).map(code => {
+    const recs = records.filter(r => memberUnitCode(r.memberId) === code);
+    return { code, recs, memberTotal: (memberTotals.get(code) || new Set()).size, memberCount: new Set(recs.map(r => r.memberId)).size, types: typeSummary(recs) };
+  }).filter(x => x.recs.length || x.memberTotal || x.code);
+  if (!rows.length) return '<div class="empty">暂无单位业绩数据</div>';
+  const showAll = canViewAggregateAmounts(records);
+  return `<div class="unit-total-bar"><div><span>全部单位合计</span><b>${showAll ? money(totalRecordPrice(records)) : `${records.length} 笔`}</b></div><div><span>参与单位</span><b>${rows.filter(x => x.recs.length).length} / ${rows.length}</b></div><div><span>上报笔数</span><b>${records.length}</b></div></div>
+  <div class="unit-summary-list">${rows.map(x => {
+    const show = canViewAggregateAmounts(x.recs);
+    const unpriced = unpricedRecordCount(x.recs);
+    return `<article class="unit-card">
+      <div class="unit-card-head"><div><strong>${safeHtml(unitLabel(x.code))}</strong><div class="muted">${x.memberCount} 人上报 / 共 ${x.memberTotal} 人 · ${x.recs.length} 笔 · ${x.types.length} 类</div></div><div class="price-total"><span>${periodText}总价</span><b>${show ? money(totalRecordPrice(x.recs)) : hiddenAmountText()}</b>${show && unpriced ? `<small>${unpriced} 笔待定价</small>` : ''}</div></div>
+      ${x.types.length ? `<div class="core-type-chips">${x.types.map(t => `<span class="pill"><span class="dot" style="background:${t.type.color}"></span>${safeHtml(t.type.name)} ${formatValue(t.value, t.type.unit)}</span>`).join('')}</div>` : '<div class="empty compact-empty">暂无业绩</div>'}
+      <div class="row wrap"><button type="button" class="ghost small" data-unit-focus="${safeHtml(x.code || UNIT_NONE)}">只看此单位</button></div>
     </article>`;
   }).join('')}</div>`;
 }
@@ -1334,7 +1503,7 @@ function coreSummaryTpl(date = todayStr()) {
   if (!groups.length) return `<div class="empty">管理员尚未配置业绩核心汇总大类</div>`;
   return `<div class="core-summary-list">${groups.map(group => {
     const ids = new Set(group.typeIds || []);
-    const records = validRecords(state.records).filter(r => r.date === date && ids.has(r.typeId));
+    const records = coreScopeRecords().filter(r => r.date === date && ids.has(r.typeId));
     const mergedItems = memberTypeSummary(records);
     const typeItems = typeSummary(records);
     const showAggregateAmount = canViewAggregateAmounts(records);
@@ -1369,7 +1538,7 @@ function renderHeader() {
     syncBtn.style.display = 'none';
     return;
   }
-  const roleText = isAdmin(user) ? '管理员' : '个人账号';
+  const roleText = isSuperAdmin(user) ? '一级管理员' : isUnitAdmin(user) ? `二级管理员 · ${normalizeUnitCode(user.unitCode)}` : (normalizeUnitCode(user.unitCode) ? `个人账号 · ${normalizeUnitCode(user.unitCode)}` : '个人账号');
   eyebrow.textContent = `${safeHtml(user.displayName || user.username)} · ${roleText}`;
   syncBtn.textContent = syncButtonText();
   syncBtn.style.display = '';
@@ -1403,15 +1572,17 @@ function render() {
   if(page==='quicktools') bindQuickToolPage();
 }
 function memberFilterTpl(id = 'memberFilter', includeAll = true, value = currentMemberFilter()) {
-  if (!isAdmin()) return `<span class="pill">我的数据</span>`;
-  return `<select id="${id}" class="compact-select">
-    ${includeAll ? `<option value="all" ${value === 'all' ? 'selected' : ''}>全部成员</option>` : ''}
-    ${state.members.map(m => `<option value="${m.id}" ${value === m.id ? 'selected' : ''}>${safeHtml(m.name)}</option>`).join('')}
-  </select>`;
+  if (!isManager()) return `<span class="pill">我的数据</span>`;
+  const unitPart = isSuperAdmin() ? unitFilterSelectTpl(`${id}Unit`) : `<span class="pill unit-pill">${safeHtml(unitLabel(currentUser().unitCode))}</span>`;
+  const members = reportMembers();
+  return `<span class="filter-pair">${unitPart}<select id="${id}" class="compact-select">
+    ${includeAll ? `<option value="all" ${value === 'all' ? 'selected' : ''}>${isSuperAdmin() && currentUnitFilter() !== 'all' ? '本单位全部成员' : '全部成员'}</option>` : ''}
+    ${members.map(m => `<option value="${m.id}" ${value === m.id ? 'selected' : ''}>${safeHtml(m.name)}</option>`).join('')}
+  </select></span>`;
 }
 function typeSelectOptions(selected = '', memberId = '', includePlaceholder = false, usePool = false) {
   const user = currentUser();
-  let list = isAdmin(user) && !memberId ? visibleTypes(user) : typesForMember(memberId || user?.memberId || '');
+  let list = isManager(user) && !memberId ? visibleTypes(user) : typesForMember(memberId || user?.memberId || '');
   if (usePool) list = applyTypePool(list, memberId || user?.memberId || '');
   if (!list.length) return '<option value="" disabled selected>请先新增该成员的业绩类型</option>';
   const placeholder = includePlaceholder ? `<option value="" disabled ${selected ? '' : 'selected'}>请选择业绩类型</option>` : '';
@@ -1448,6 +1619,7 @@ function authTpl() {
       <div class="field"><label>登录账号</label><input name="username" autocomplete="username" placeholder="建议使用姓名拼音或工号" required ${ready ? '' : 'disabled'}></div>
       <div class="field"><label>密码</label><input name="password" type="password" autocomplete="new-password" minlength="4" placeholder="至少 4 位" required ${ready ? '' : 'disabled'}></div>
       <div class="field"><label>确认密码</label><input name="confirmPassword" type="password" autocomplete="new-password" minlength="4" required ${ready ? '' : 'disabled'}></div>
+      <div class="field"><label>单位编号</label><input name="unitCode" maxlength="20" autocapitalize="characters" placeholder="请输入所属单位编号（向总管理员索取）" required ${ready ? '' : 'disabled'}></div>
       <div class="field"><label>注册校验码</label><input name="registrationCode" placeholder="请输入管理员提供的最新校验码" required ${ready ? '' : 'disabled'}></div>
       <button class="soft full" type="submit" ${ready ? '' : 'disabled'}>注册并登录</button>
     </form>
@@ -1499,7 +1671,7 @@ function homeTpl() {
     <section class="card hero module-content">
       <div class="row"><div class="muted" style="color:rgba(255,255,255,.78)">${today}</div>${memberFilterTpl('homeMemberFilter')}</div>
       <div class="big">${showDayAmount ? `今日业绩总价 ${money(totalRecordPrice(dRecs))}` : `今日业绩汇总 ${dRecs.length} 笔`}</div>
-      <div class="muted" style="color:rgba(255,255,255,.78); margin-top:6px">当前账号：${safeHtml(user.displayName || user.username)}${isAdmin(user) ? '（管理员）' : ''} · 今日上报 ${dRecs.length} 笔</div>
+      <div class="muted" style="color:rgba(255,255,255,.78); margin-top:6px">当前账号：${safeHtml(user.displayName || user.username)}${user.role !== 'user' ? `（${roleLabel(user.role)}）` : ''}${normalizeUnitCode(user.unitCode) ? ` · ${safeHtml(unitLabel(user.unitCode))}` : (isSuperAdmin(user) ? '' : ' · 未分配单位')} · 今日上报 ${dRecs.length} 笔</div>
       <div class="grid" style="margin-top:14px">
         <div class="metric"><div class="label">今日涉及项目</div><div class="value">${todayTypes.length} 项</div></div>
         <div class="metric"><div class="label">${showMonthAmount ? '本月业绩总价' : '本月上报记录'}</div><div class="value" style="font-size:18px">${showMonthAmount ? money(totalRecordPrice(mRecs)) : `${mRecs.length} 笔`}</div></div>
@@ -1511,7 +1683,7 @@ function homeTpl() {
       <button class="ghost" data-page-jump="month" data-module-open="overview">查看月统计</button>
     </section>` : '';
   const core = moduleCardTpl('home', 'core', '业绩核心汇总', `
-    <div class="row wrap module-toolbar"><input id="coreSummaryDatePicker" type="date" value="${selectedCoreDate}" style="max-width:150px">${isAdmin(user) ? '<button class="ghost small" data-page-jump="settings" data-module-open="core">管理汇总大类</button>' : ''}<span class="pill">所有成员可见</span></div>
+    <div class="row wrap module-toolbar"><input id="coreSummaryDatePicker" type="date" value="${selectedCoreDate}" style="max-width:150px">${isSuperAdmin(user) ? unitFilterSelectTpl('coreUnitFilter') : ''}${isAdmin(user) ? '<button class="ghost small" data-page-jump="settings" data-module-open="core">管理汇总大类</button>' : ''}<span class="pill">${isSuperAdmin(user) ? (currentUnitFilter() === 'all' ? '全部单位' : safeHtml(unitLabel(currentUnitFilter() === UNIT_NONE ? '' : currentUnitFilter()))) : (normalizeUnitCode(user.unitCode) ? '本单位成员可见' : '所有成员可见')}</span></div>
     <p class="muted">由管理员定义汇总大类及包含的业绩类型；可选择日期查看全体成员符合条件的业绩及归属人。${amountVisibilityMode() === 'all' || isAdmin(user) ? '' : '金额按管理员设置隐藏。'}</p>
     ${coreSummaryTpl(selectedCoreDate)}`);
   const todayPanel = moduleCardTpl('home', 'today', `今日各项业绩${showDayAmount ? '与价格' : ''}`, `
@@ -1528,21 +1700,27 @@ function homeTpl() {
 function addTpl() {
   const user = currentUser();
   ensureUserMember(user);
-  const memberField = isAdmin(user)
-    ? `<div class="field"><label>成员</label><select id="recordMemberSelect" name="memberId" required>${state.members.map(m => `<option value="${m.id}">${safeHtml(m.name)}${m.role ? ' · ' + safeHtml(m.role) : ''}</option>`).join('')}</select></div>`
-    : `<input type="hidden" name="memberId" value="${safeHtml(user.memberId)}"><div class="field"><label>成员</label><div class="readonly-box">${safeHtml(memberById(user.memberId)?.name || user.displayName || user.username)} · 仅记录自己的业绩</div></div>`;
+  const manager = isManager(user);
+  const defMember = defaultRecordMemberId(user);
+  const memberField = manager
+    ? `<div class="field"><label>成员${isSuperAdmin(user) ? '（全部单位）' : '（' + safeHtml(unitLabel(user.unitCode)) + '）'}</label><select id="recordMemberSelect" name="memberId" required>${managedMembers(user).map(m => `<option value="${m.id}" ${m.id === defMember ? 'selected' : ''}>${safeHtml(m.name)}${m.role ? ' · ' + safeHtml(m.role) : ''}${isSuperAdmin(user) ? ' · ' + safeHtml(unitLabel(memberUnitCode(m.id))) : ''}</option>`).join('')}</select></div>`
+    : `<input type="hidden" name="memberId" value="${safeHtml(user.memberId)}">`;
+  const who = memberById(user.memberId)?.name || user.displayName || user.username;
   const draft = savedRecordDraft();
-  return `<section class="card">
-    <div class="section-title"><h2>新增业绩记录</h2><span class="muted">登录后按账号自动归属</span></div>
-    <form id="recordForm">
+  return `<section class="card record-card">
+    <div class="section-title"><h2>新增业绩记录</h2><span class="muted">${manager ? '管理员代录' : safeHtml(who) + ' · 仅记录自己的业绩'}</span></div>
+    <form id="recordForm" class="record-form">
       ${memberField}
-      <div class="field"><label>业绩类型</label><select id="recordTypeSelect" name="typeId" required>${typeSelectOptions('', isAdmin(user) ? (state.members[0]?.id || '') : user.memberId, true, true)}</select><div id="recordPriceHint" class="field-hint">请选择业绩类型查看单价</div><div class="field-hint pool-hint"><span id="recordPoolHintText">${safeHtml(typePoolHintText(isAdmin(user) ? (state.members[0]?.id || '') : user.memberId))}</span> <button type="button" class="ghost small" data-page-jump="settings" data-module-open="typepool">调整类型池</button></div></div>
-      <div class="field"><label>上报数量 / 数值</label><input name="value" type="number" inputmode="decimal" step="0.01" min="0" placeholder="例如 50、3、1" required /></div>
-      <div class="field"><label>日期</label><input id="recordDatePicker" name="date" type="date" value="${safeHtml(draft.date || todayStr())}" required /></div>
-      <div class="field"><label>备注</label><textarea name="remark" placeholder="例如：信用卡上报情况。不要填写身份证、银行卡号等敏感信息。"></textarea></div>
+      <div class="field"><label>业绩类型</label><select id="recordTypeSelect" name="typeId" required>${typeSelectOptions('', defMember, true, true)}</select>
+        <div class="field-hint record-hints"><span id="recordPriceHint">请选择业绩类型查看单价</span><span class="pool-hint"><span id="recordPoolHintText">${safeHtml(typePoolHintText(defMember))}</span> <button type="button" class="ghost small link-btn" data-page-jump="settings" data-module-open="typepool">调整类型池</button></span></div></div>
+      <div class="record-row2">
+        <div class="field"><label>日期</label><input id="recordDatePicker" name="date" type="date" value="${safeHtml(draft.date || todayStr())}" required /></div>
+        <div class="field"><label>上报数量 / 数值</label><input name="value" type="number" inputmode="decimal" step="0.01" min="0" placeholder="例如 50、3" required /></div>
+      </div>
+      <div class="field"><label>备注（可选）</label><textarea name="remark" rows="2" placeholder="选填；勿填身份证、银行卡号"></textarea></div>
       <button class="primary full" type="submit">保存记录</button>
     </form>
-    <p class="muted">待审核的业绩暂不计入有效报表，管理员可在“我的 → 业绩二次审核”处理。</p>
+    <p class="muted record-note">待审核的业绩暂不计入有效报表，管理员可在“我的 → 业绩二次审核”处理。</p>
   </section>`;
 }
 function dayTpl() {
@@ -1554,7 +1732,8 @@ function dayTpl() {
     { id: 'overview', icon: '概览', title: '日报概览', desc: '选择日期和成员并查看关键数字' },
     { id: 'types', icon: '分类', title: '各项业绩汇总', desc: '查看各类型当天数量与总价' },
     { id: 'textsummary', icon: '文本', title: '日报文本汇总', desc: '生成可直接复制的当日业绩文本' },
-    ...(isAdmin() ? [{ id: 'members', icon: '成员', title: '成员价格明细', desc: '查看每位成员当天业绩明细' }] : []),
+    ...(isManager() ? [{ id: 'members', icon: '成员', title: '成员价格明细', desc: '查看每位成员当天业绩明细' }] : []),
+    ...(isSuperAdmin() ? [{ id: 'units', icon: '单位', title: '单位汇总', desc: '按单位对比当天业绩，并查看总体情况' }] : []),
     { id: 'details', icon: '明细', title: '当天记录明细', desc: '查看或删除有权限的原始记录' }
   ];
   const hub = moduleHubTpl('day', '日报功能', modules);
@@ -1581,15 +1760,16 @@ function dayTpl() {
     <textarea id="dayTextSummary" class="day-text-summary" rows="8" readonly placeholder="当天暂无业绩记录">${safeHtml(summaryText)}</textarea>
     <div class="row wrap" style="margin-top:10px"><button type="button" id="dayTextCopyBtn" class="primary">复制全部文本</button><button type="button" id="dayTextSelectBtn" class="ghost">全选文本</button></div>
     <div class="field-hint">${summaryText ? `共 ${summaryText.split('\n').length - (withHeader ? 1 : 0)} 项业绩（${recs.length} 笔记录汇总）；同名同单位的业绩已合并。` : '当天暂无可汇总的业绩。'}</div>`, date);
-  const members = isAdmin() ? moduleCardTpl('day', 'members', '每位成员当日业绩价格明细', memberPricingBreakdown(recs, '当日'), '管理员视图') : '';
+  const members = isManager() ? moduleCardTpl('day', 'members', '每位成员当日业绩价格明细', memberPricingBreakdown(recs, '当日'), isSuperAdmin() ? '一级管理员视图' : '单位管理员视图') : '';
+  const unitsCard = isSuperAdmin() ? moduleCardTpl('day', 'units', '各单位当日业绩汇总', unitSummaryTpl(accessibleRecords(state.records.filter(r => r.date === date)), '当日'), '一级管理员视图') : '';
   const details = moduleCardTpl('day', 'details', '明细记录', recs.length ? `<div class="list">${recs.map(recordItem).join('')}</div>` : '<div class="empty">当天还没有记录</div>', date);
-  return `${hub}${overview}${types}${textSummary}${members}${details}`;
+  return `${hub}${overview}${types}${textSummary}${unitsCard}${members}${details}`;
 }
 function monthTpl() {
   const month = window.__selectedMonth || monthStr();
   const memberId = currentMemberFilter();
-  const trendBaseTypes = isAdmin() && memberId === 'all' ? visibleTypes() : typesForMember(memberId);
-  const availableTrendTypes = applyTypePool(trendBaseTypes, isAdmin() && memberId === 'all' ? (currentUser()?.memberId || '') : memberId);
+  const trendBaseTypes = isManager() && memberId === 'all' ? visibleTypes() : typesForMember(memberId);
+  const availableTrendTypes = applyTypePool(trendBaseTypes, isManager() && memberId === 'all' ? (currentUser()?.memberId || '') : memberId);
   const selectedType = availableTrendTypes.some(t => t.id === window.__selectedTypeId) ? window.__selectedTypeId : '';
   const recs = monthRecords(month, memberId);
   const typeItems = typeSummary(recs);
@@ -1600,7 +1780,8 @@ function monthTpl() {
     { id: 'distribution', icon: '占比', title: '业绩占比分布', desc: '查看各项业绩价格占当月总价格的比例' },
     { id: 'trend', icon: '趋势', title: '单项每日趋势', desc: '查看某一业绩类型每日变化' },
     { id: 'summary', icon: '汇总', title: '单项业绩汇总', desc: '查看每种业绩数量与总价' },
-    ...(isAdmin() ? [{ id: 'members', icon: '成员', title: '成员月度明细', desc: '查看每位成员月度价格明细' }] : [])
+    ...(isManager() ? [{ id: 'members', icon: '成员', title: '成员月度明细', desc: '查看每位成员月度价格明细' }] : []),
+    ...(isSuperAdmin() ? [{ id: 'units', icon: '单位', title: '单位汇总', desc: '按单位对比本月业绩，并查看总体情况' }] : [])
   ];
   const hub = moduleHubTpl('month', '月报功能', modules);
   const overview = moduleCardTpl('month', 'overview', '月统计概览', `
@@ -1611,37 +1792,40 @@ function monthTpl() {
   const chart = moduleCardTpl('month', 'chart', `不同业绩月${showAmount ? '总价格' : '总数量'}`, typeBarChart(typeItems), showAmount ? '同时显示数量与总价' : '按业绩数量展示');
   const distribution = moduleCardTpl('month', 'distribution', '业绩占比分布', performanceShareDistribution(typeItems, recs), amountVisibilityMode() === 'hidden' ? '金额已隐藏，仅展示占比' : '按当月业绩价格计算');
   const trend = moduleCardTpl('month', 'trend', '单项业绩每日趋势', `
-    <div class="trend-picker-box"><div class="trend-picker-label"><span>选择业绩类型</span><em>仅显示“业绩类型池”中的类型；切换后查看该类型每天的数量变化</em></div><select id="trendTypePicker" class="trend-select">${isAdmin() && memberId === 'all' ? typeSelectOptions(selectedType, '', true, true) : typeSelectOptions(selectedType, memberId, true, true)}</select></div>
+    <div class="trend-picker-box"><div class="trend-picker-label"><span>选择业绩类型</span><em>仅显示“业绩类型池”中的类型；切换后查看该类型每天的数量变化</em></div><select id="trendTypePicker" class="trend-select">${isManager() && memberId === 'all' ? typeSelectOptions(selectedType, '', true, true) : typeSelectOptions(selectedType, memberId, true, true)}</select></div>
     ${availableTrendTypes.length ? singleTypeDailyTrend(month, selectedType, memberId) : '<div class="empty">请先新增业绩类型</div>'}`, month);
   const summary = moduleCardTpl('month', 'summary', `本月单项业绩数量${showAmount ? '与总价' : ''}`, summaryList(typeItems, true), month);
-  const members = isAdmin() ? moduleCardTpl('month', 'members', '每位成员月度业绩价格明细', memberPricingBreakdown(recs, '本月'), '管理员视图') : '';
-  return `${hub}${overview}${chart}${distribution}${trend}${summary}${members}`;
+  const members = isManager() ? moduleCardTpl('month', 'members', '每位成员月度业绩价格明细', memberPricingBreakdown(recs, '本月'), isSuperAdmin() ? '一级管理员视图' : '单位管理员视图') : '';
+  const unitsCard = isSuperAdmin() ? moduleCardTpl('month', 'units', '各单位月度业绩汇总', unitSummaryTpl(accessibleRecords(state.records.filter(r => r.date && r.date.startsWith(month))), '本月'), '一级管理员视图') : '';
+  return `${hub}${overview}${chart}${distribution}${trend}${summary}${unitsCard}${members}`;
 }
 function settingsTpl() {
   const user = currentUser();
   const admin = isAdmin(user);
-  const toolsTitle = admin ? '数据工具（全部数据）' : '数据工具（仅本人数据）';
+  const toolsTitle = admin ? '数据工具（全部数据）' : isUnitAdmin(user) ? '数据工具（本单位数据）' : '数据工具（仅本人数据）';
+  const manager = isManager(user);
   const modules = [
     { id: 'account', icon: '账号', title: '账号与密码', desc: '查看当前账号、修改密码或退出' },
     { id: 'sync', icon: '同步', title: '自动同步状态', desc: '查看同步状态并手动拉取或上传' },
     { id: 'amount', icon: '金额', title: '金额显示权限', desc: admin ? '设置普通用户可见的金额范围' : '查看管理员设置的金额权限' },
     ...(admin ? [{ id: 'cloud', icon: '云端', title: '统一云端配置', desc: '修改全公司唯一数据存储位置' }] : []),
     ...(admin ? [{ id: 'registration', icon: '注册', title: '注册校验码', desc: '修改新用户注册校验码' }] : []),
-    ...(admin ? [{ id: 'users', icon: '用户', title: '用户账号管理', desc: '重置密码、角色和账号状态' }] : []),
-    ...(admin ? [{ id: 'members', icon: '成员', title: '成员管理', desc: '新增或维护成员资料' }] : []),
+    ...(admin ? [{ id: 'units', icon: '单位', title: '单位管理', desc: '设置单位编号，查看各单位人员' }] : []),
+    ...(manager ? [{ id: 'users', icon: '用户', title: admin ? '用户账号管理' : '本单位人员管理', desc: admin ? '分配单位、设置角色、重置密码和账号状态' : '重置本单位人员密码、停用或强制下线' }] : []),
+    ...(manager ? [{ id: 'members', icon: '成员', title: '成员管理', desc: '新增或维护成员资料' }] : []),
     { id: 'typepool', icon: '类型池', title: '业绩类型池', desc: '从全部业绩类型中挑选我的常用类型，记录页只显示这些' },
     { id: 'types', icon: '类别', title: admin ? '业绩类型与定价' : '我的业绩类型', desc: admin ? '定价并将个人类别转为公共类别' : '新增和查看个人可用类别' },
     ...(admin ? [{ id: 'core', icon: '核心', title: '核心汇总管理', desc: '维护首页核心汇总大类' }] : []),
     { id: 'manager', icon: '管家', title: '业绩管家', desc: '管理员直接进入，其他用户须验证管家口令' },
-    ...(admin ? [{ id: 'reviews', icon: '审核', title: '业绩二次审核', desc: '审核待生效的业绩记录' }] : []),
+    ...(manager ? [{ id: 'reviews', icon: '审核', title: '业绩二次审核', desc: admin ? '审核待生效的业绩记录' : '审核本单位待生效的业绩记录' }] : []),
     { id: 'reminder', icon: '提醒', title: '每日录入提醒', desc: '设置每天晚上的任务栏通知时间' },
     { id: 'tools', icon: '工具', title: toolsTitle, desc: '导出数据或清理有权限的记录' },
     { id: 'about', icon: '关于', title: '关于该应用程序', desc: '查看开发者、版本信息和使用说明' }
   ];
   const hub = moduleHubTpl('settings', '我的功能', modules, '从下拉框选择设置或管理功能，选中后只在下方显示对应板块。');
   const account = moduleCardTpl('settings', 'account', '当前账号', `
-    <div class="profile-box"><div><strong>${safeHtml(user.displayName || user.username)}</strong><div class="muted">账号：${safeHtml(user.username)} · 数据编号：${safeHtml(user.id)} · 单设备登录保护已开启 · ${admin ? '可管理全部数据' : '只能上传和修改本人数据'}</div></div><button id="logoutBtn" class="ghost small">退出登录</button></div>
-    <form id="changePasswordForm" class="mini-form"><div class="grid"><div class="field"><label>原密码</label><input name="oldPassword" type="password" required></div><div class="field"><label>新密码</label><input name="newPassword" type="password" minlength="4" required></div></div><button class="soft full" type="submit">修改密码</button></form>`, admin ? '管理员' : '普通用户');
+    <div class="profile-box"><div><strong>${safeHtml(user.displayName || user.username)}</strong><div class="muted">账号：${safeHtml(user.username)} · 数据编号：${safeHtml(user.id)} · 单设备登录保护已开启 · ${admin ? '一级管理员：可管理全部单位和数据' : isUnitAdmin(user) ? `二级管理员：可管理 ${safeHtml(unitLabel(user.unitCode))} 的人员和数据` : `只能上传和修改本人数据${normalizeUnitCode(user.unitCode) ? ' · 所属单位：' + safeHtml(unitLabel(user.unitCode)) : ' · 尚未分配单位，请联系总管理员'}`}</div></div><button id="logoutBtn" class="ghost small">退出登录</button></div>
+    <form id="changePasswordForm" class="mini-form"><div class="grid"><div class="field"><label>原密码</label><input name="oldPassword" type="password" required></div><div class="field"><label>新密码</label><input name="newPassword" type="password" minlength="4" required></div></div><button class="soft full" type="submit">修改密码</button></form>`, roleLabel(user.role));
   const sync = moduleView('settings') === 'sync' ? `${syncStatusPanelTpl()}<section class="card module-content"><div class="section-title"><h2>手动同步操作</h2><span class="pill">统一云端</span></div><p class="muted">${admin ? '管理员可拉取全员数据或执行初始化 / 安全同步。' : '无需配置云端地址；拉取公共配置与全员汇总，上传时只更新本人数据文件。'}</p><div class="row wrap"><button id="pullBtn" class="ghost">${admin ? '拉取全员数据' : '立即拉取'}</button><button id="pushBtn" class="soft">${admin ? '初始化 / 安全同步' : '安全同步本人数据'}</button></div></section>` : '';
   const amount = admin ? moduleCardTpl('settings', 'amount', '普通用户金额显示权限', `
     <p class="muted">管理员始终可以查看单价和金额。该设置控制普通用户页面、核心汇总和导出文件中的金额显示。</p>
@@ -1652,15 +1836,16 @@ function settingsTpl() {
     <form id="configForm"><div class="field"><label>单位/公司名称</label><input name="companyName" value="${safeHtml(config.companyName || '')}" placeholder="例如：XX支行"></div><div class="grid"><div class="field"><label>yunduan 用户名/组织</label><input name="owner" value="${safeHtml(config.owner)}" required></div><div class="field"><label>仓库名</label><input name="repo" value="${safeHtml(config.repo)}" required></div></div><div class="grid"><div class="field"><label>分支</label><input name="branch" value="${safeHtml(config.branch || 'master')}" required></div><div class="field"><label>全员总数据目录</label><input name="path" value="${safeHtml(config.path || 'data/performance-v14')}" required><div class="field-hint">只填写一个目录，不填写人员姓名，也不要填写 performance.json 文件名。</div></div></div><div class="field"><label>私人令牌 Access Token</label><input name="token" type="password" value="${safeHtml(config.token)}" required></div><button class="primary full" type="submit">保存全公司统一配置</button></form>
     <div class="field-hint">${packageCloudConfigLocked() ? '当前安装包已锁定内置统一配置。' : packageCloudConfigReady() ? '安装包内含默认统一配置；管理员保存后可在本设备覆盖。' : '当前安装包未预置实际仓库信息。'}</div>`, '一次配置') : '';
   const registration = admin ? moduleCardTpl('settings', 'registration', '注册校验码', `<form id="registrationCodeForm" class="mini-form"><div class="field"><label>当前注册校验码</label><input name="registrationCode" value="${safeHtml(state.registrationCode || '')}" required></div><button class="soft full" type="submit">保存注册校验码</button></form>`, '管理员管理') : '';
-  const users = admin ? moduleCardTpl('settings', 'users', '用户账号管理', `<p class="muted">可停用账号、强制下线当前设备、仅永久删除登录账号，或连同成员资料和全部业绩数据一起永久删除。永久删除需要二次确认，并会立即同步到统一云端。</p><div class="list">${(state.users || []).map(userItem).join('')}</div>`) : '';
-  const members = admin ? moduleCardTpl('settings', 'members', '成员管理', `<div class="row wrap module-toolbar"><span class="muted">维护成员姓名与岗位信息</span><button id="addMemberBtn" class="ghost small">新增成员</button></div><div class="list">${state.members.map(memberItem).join('')}</div>`) : '';
+  const users = manager ? moduleCardTpl('settings', 'users', admin ? '用户账号管理' : '本单位人员管理', usersAdminTpl(), roleLabel(user.role)) : '';
+  const units = admin ? moduleCardTpl('settings', 'units', '单位管理', unitsAdminTpl(), '一级管理员') : '';
+  const members = manager ? moduleCardTpl('settings', 'members', '成员管理', `<div class="row wrap module-toolbar"><span class="muted">${admin ? '维护成员姓名、岗位及所属单位' : '维护本单位成员姓名与岗位'}</span><button id="addMemberBtn" class="ghost small">新增成员</button></div><div class="list">${managedMembers(user).map(memberItem).join('')}</div>`) : '';
   const types = moduleCardTpl('settings', 'types', admin ? '业绩类型与定价管理' : '我的业绩类型', `
     <div class="row wrap module-toolbar"><p class="muted">${admin ? '可为公共类型和个人类型定价；个人类型可转为公共类型。管理员删除类型时仅停止后续录入，历史记录、历史月份统计和原定价数据均保留。' : '新增名称时会先匹配公共类型；同名公共类型存在时直接使用。'}</p><button id="addTypeBtn" class="ghost small">${admin ? '新增公共类型' : '新增个人类型'}</button></div>
     <div class="list">${visibleTypes(user).map(typeItem).join('') || `<div class="empty">${admin ? '暂无业绩类型' : '暂无业绩类型，可点击新增类型'}</div>`}</div>`);
   const typepool = moduleCardTpl('settings', 'typepool', '业绩类型池', typePoolTpl(), '仅影响我的记录页');
   const core = admin ? moduleCardTpl('settings', 'core', '业绩核心汇总管理', `<p class="muted">添加首页展示的大类并勾选包含的业绩类型。所有成员可按日期查看。</p>${coreSummaryManagementTpl()}`, '仅管理员维护') : '';
   const managerHub = moduleCardTpl('settings', 'manager', '业绩管家', '<p class="muted">配置人员、类型、关键词包含规则和单价，并生成新的 XLSX 汇总。</p><button id="openManagerBtn" class="primary full">进入业绩管家独立页面</button>');
-  const reviews = admin ? moduleCardTpl('settings', 'reviews', '待审核业绩', reviewQueueTpl()) : '';
+  const reviews = manager ? moduleCardTpl('settings', 'reviews', '待审核业绩', reviewQueueTpl()) : '';
   const reminder = moduleCardTpl('settings', 'reminder', '每日业绩录入提醒', `
     <p class="muted">开启后，每天到达设置时间时提醒当前设备用户录入当天业绩。本设置只保存在本机，不上传云端。</p>
     <form id="reminderForm" class="reminder-form">
@@ -1674,7 +1859,9 @@ function settingsTpl() {
       ${hasNativeReminder() ? '<button id="backgroundTestReminderBtn" class="ghost small" type="button">1 分钟后后台测试</button><button id="notificationSettingsBtn" class="ghost small" type="button">通知设置</button><button id="alarmSettingsBtn" class="ghost small" type="button">精确定时设置</button><button id="batterySettingsBtn" class="ghost small" type="button">后台与电池设置</button>' : ''}
     </div>
     <div class="field-hint">${safeHtml(reminderPlatformHint())}</div>`, '本机设置');
-  const tools = moduleCardTpl('settings', 'tools', toolsTitle, `<label class="manager-check"><input id="useManagerOneTime" type="checkbox"> 本次导出使用业绩管家设置（仅本次生效）</label><div class="row wrap"><button id="exportMonthlySummaryBtn" class="primary" style="${admin ? '' : 'display:none'}">导出当月全员汇总 XLSX</button><button id="exportExcelBtn" class="ghost">导出原有明细 Excel</button><button id="exportCsvBtn" class="ghost">导出 CSV</button><button id="exportTxtBtn" class="ghost">${admin ? '导出所有人 TXT' : '导出我的 TXT'}</button><button id="clearBtn" class="danger">${admin ? '清空全部记录' : '清空我的记录'}</button></div>`);
+  const tools = moduleCardTpl('settings', 'tools', toolsTitle, `<p class="muted">${admin ? '一级管理员：可调取所有单位的数据，也可选择某一单位。' : isUnitAdmin(user) ? `二级管理员：只可调取本单位（${safeHtml(unitLabel(user.unitCode))}）的数据。` : '普通员工：只可调取本人的数据。'} 数据按所选月份调取（以整月为跨度）。</p>
+    <div class="tool-filters"><div class="field"><label>调取月份</label><input id="toolMonth" type="month" value="${safeHtml(window.__toolMonth || window.__selectedMonth || monthStr())}"></div>${admin ? `<div class="field"><label>调取单位</label><select id="toolUnit">${unitFilterOptionsHtml(window.__toolUnit || 'all')}</select></div>` : ''}</div>
+    <label class="manager-check"><input id="useManagerOneTime" type="checkbox"> 本次导出使用业绩管家设置（仅本次生效）</label><div class="row wrap"><button id="exportMonthlySummaryBtn" class="primary" style="${manager ? '' : 'display:none'}">导出所选月份汇总 XLSX</button><button id="exportExcelBtn" class="ghost">导出所选月份明细 Excel</button><button id="exportCsvBtn" class="ghost">导出所选月份 CSV</button><button id="exportTxtBtn" class="ghost">${manager ? '导出所选月份所有人 TXT' : '导出我的 TXT'}</button><button id="clearBtn" class="danger">${admin ? '清空全部记录' : '清空我的记录'}</button></div>`);
   const about = moduleCardTpl('settings', 'about', '关于该应用程序', `
     <div class="about-app">
       <div class="about-app-row"><span>开发者</span><strong>崔子坤</strong></div>
@@ -1682,7 +1869,7 @@ function settingsTpl() {
       <div class="about-app-row"><span>当前版本</span><strong>${APP_VERSION}</strong></div>
       <p>该软件仅限内部人员提供便利使用，不作任何商业用途使用，欢迎交流学习。</p>
     </div>`, '内部使用');
-  return `${hub}${account}${sync}${amount}${cloud}${registration}${users}${members}${typepool}${types}${core}${managerHub}${reviews}${reminder}${tools}${about}`;
+  return `${hub}${account}${sync}${amount}${cloud}${registration}${units}${users}${members}${typepool}${types}${core}${managerHub}${reviews}${reminder}${tools}${about}`;
 }
 function typePoolItemTpl(t, selected) {
   const mine = typeOwnerId(t) === currentUser()?.memberId;
@@ -1892,26 +2079,66 @@ function typeItemReadonly(t) {
   return typeItem(t);
 }
 function memberItem(m) {
-  return `<div class="item">
-    <div><div class="item-title">${safeHtml(m.name)}</div><div class="item-sub">${safeHtml(m.role || '未设置岗位')}</div></div>
-    <button class="danger small" data-delete-member="${m.id}">删除</button>
+  const linked = (state.users || []).find(u => u.memberId === m.id);
+  const code = memberUnitCode(m.id);
+  const superAdmin = isSuperAdmin();
+  return `<div class="item member-item">
+    <div style="flex:1"><div class="item-title">${safeHtml(m.name)} <span class="pill mini unit-pill">${safeHtml(linked?.role === 'admin' ? '全部单位' : unitLabel(code))}</span>${linked ? '<span class="pill mini">已关联账号</span>' : ''}</div><div class="item-sub">${safeHtml(m.role || '未设置岗位')}</div></div>
+    <div class="row wrap user-actions">${superAdmin && !linked ? `<select class="unit-assign" data-member-unit="${m.id}" aria-label="所属单位">${unitAssignOptionsHtml(code)}</select>` : ''}${superAdmin ? `<button class="danger small" data-delete-member="${m.id}">删除</button>` : ''}</div>
   </div>`;
 }
+function usersAdminTpl() {
+  const me = currentUser();
+  const superAdmin = isSuperAdmin(me);
+  const filter = superAdmin ? (window.__userUnitFilter || 'all') : 'all';
+  let list = (state.users || []).filter(u => superAdmin || canManageUser(u, me) || u.id === me.id);
+  if (superAdmin && filter !== 'all') list = list.filter(u => (filter === UNIT_NONE ? !normalizeUnitCode(u.unitCode) : normalizeUnitCode(u.unitCode) === filter));
+  const order = ['', ...activeUnits().map(u => u.code)];
+  list = list.slice().sort((a, b) => {
+    const ra = a.role === 'admin' ? 0 : 1, rb = b.role === 'admin' ? 0 : 1;
+    const ua = normalizeUnitCode(a.unitCode), ub = normalizeUnitCode(b.unitCode);
+    return ra - rb || (order.indexOf(ua) < 0 ? 999 : order.indexOf(ua)) - (order.indexOf(ub) < 0 ? 999 : order.indexOf(ub)) || String(a.displayName || a.username).localeCompare(String(b.displayName || b.username), 'zh-CN');
+  });
+  const unassigned = (state.users || []).filter(u => u.role !== 'admin' && !normalizeUnitCode(u.unitCode)).length;
+  return `<p class="muted">${superAdmin ? '一级管理员可为所有人员分配单位编号、设置二级管理员、重置密码、停用账号或强制下线；永久删除需要二次确认并立即同步云端。已注册的老用户单位编号预留为空，请在此统一分配。' : `可管理 ${safeHtml(unitLabel(me.unitCode))} 的普通用户：重置密码、停用/启用、强制下线。`}</p>
+    ${superAdmin ? `<div class="row wrap module-toolbar"><select id="userUnitFilter" class="compact-select" data-user-unit-filter>${unitFilterOptionsHtml(filter)}</select><span class="pill">${list.length} 人</span>${unassigned ? `<button type="button" class="soft small" data-user-filter-none>待分配单位 ${unassigned} 人</button>` : ''}</div>` : ''}
+    <div class="list">${list.map(userItem).join('') || '<div class="empty">暂无人员</div>'}</div>`;
+}
+function unitsAdminTpl() {
+  const units = activeUnits();
+  const users = state.users || [];
+  const none = users.filter(u => u.role !== 'admin' && !normalizeUnitCode(u.unitCode));
+  const rows = units.map(u => {
+    const us = users.filter(x => normalizeUnitCode(x.unitCode) === u.code);
+    const ms = (state.members || []).filter(m => memberUnitCode(m.id) === u.code);
+    const admins = us.filter(x => x.role === 'unit_admin').map(x => x.displayName || x.username);
+    return `<div class="item"><div style="flex:1"><div class="item-title">${safeHtml(u.code)} ${safeHtml(u.name || '（未命名）')}${u.active === false ? ' <span class="pill mini danger-pill">已停用</span>' : ''}</div><div class="item-sub">${us.length} 个账号 · ${ms.length} 名成员 · 二级管理员：${safeHtml(admins.join('、') || '未设置')}</div></div>
+      <div class="row wrap user-actions"><button class="ghost small" data-unit-view="${safeHtml(u.code)}">查看人员</button><button class="ghost small" data-unit-rename="${safeHtml(u.code)}">改名称</button><button class="soft small" data-unit-toggle="${safeHtml(u.code)}">${u.active === false ? '启用' : '停用'}</button><button class="danger small" data-unit-delete="${safeHtml(u.code)}">删除</button></div></div>`;
+  }).join('');
+  return `<p class="muted">单位编号由一级管理员设置，人员注册时必须填写有效的单位编号；停用后不能再用该编号注册。单位编号设置后不可修改，如需调整请新增编号并重新分配人员。</p>
+    <form id="unitForm" class="mini-form"><div class="grid"><div class="field"><label>单位编号</label><input name="code" maxlength="20" placeholder="如 001 或 BJ01" required></div><div class="field"><label>单位名称（可选）</label><input name="name" maxlength="30" placeholder="如 北京分行"></div></div><button class="primary full" type="submit">新增单位</button></form>
+    ${none.length ? `<div class="unit-alert">有 <strong>${none.length}</strong> 名已注册人员尚未分配单位编号。<button type="button" class="soft small" data-user-filter-none>去分配</button></div>` : ''}
+    <div class="list">${rows || '<div class="empty">尚未设置单位编号，请先新增单位；设置前新用户无法注册。</div>'}</div>`;
+}
 function userItem(u) {
+  const me = currentUser();
+  const superAdmin = isSuperAdmin(me);
   const linkedMember = memberById(u.memberId);
-  const isSelf = currentUser()?.id === u.id;
-  return `<div class="item">
+  const isSelf = me?.id === u.id;
+  const canManage = canManageUser(u, me);
+  const code = normalizeUnitCode(u.unitCode);
+  const unitText = u.role === 'admin' ? '全部单位' : unitLabel(code);
+  return `<div class="item user-item">
     <div style="flex:1">
-      <div class="item-title">${safeHtml(u.displayName || u.username)} <span class="pill mini">${u.role === 'admin' ? '管理员' : '普通用户'}</span>${u.active === false ? '<span class="pill mini danger-pill">已停用</span>' : ''}</div>
+      <div class="item-title">${safeHtml(u.displayName || u.username)} <span class="pill mini">${roleLabel(u.role)}</span><span class="pill mini unit-pill">${safeHtml(unitText)}</span>${u.active === false ? '<span class="pill mini danger-pill">已停用</span>' : ''}</div>
       <div class="item-sub">账号：${safeHtml(u.username)} · 数据编号：${safeHtml(u.id)} · 成员：${safeHtml(linkedMember?.name || '未关联')}</div>
     </div>
     <div class="row wrap user-actions">
-      <button class="ghost small" data-reset-password="${u.id}">重置密码</button>
-      ${isSelf ? '' : `<button class="soft small" data-toggle-role="${u.id}">${u.role === 'admin' ? '设为普通' : '设为管理员'}</button>`}
-      ${isSelf ? '' : `<button class="soft small" data-toggle-user="${u.id}">${u.active === false ? '启用' : '停用'}</button>`}
-      ${isSelf ? '' : `<button class="ghost small" data-force-logout-user="${u.id}">强制下线</button>`}
-      ${isSelf ? '' : `<button class="ghost small" data-delete-account-only="${u.id}">仅删除账号</button>`}
-      ${isSelf ? '' : `<button class="danger small" data-delete-account-data="${u.id}">删除账号及数据</button>`}
+      ${superAdmin && u.role !== 'admin' ? `<select class="unit-assign" data-user-unit="${u.id}" aria-label="所属单位">${unitAssignOptionsHtml(code)}</select>` : ''}
+      ${superAdmin && !isSelf ? `<select class="unit-assign" data-user-role="${u.id}" aria-label="账号角色"><option value="user" ${u.role === 'user' ? 'selected' : ''}>普通用户</option><option value="unit_admin" ${u.role === 'unit_admin' ? 'selected' : ''}>二级管理员</option><option value="admin" ${u.role === 'admin' ? 'selected' : ''}>一级管理员</option></select>` : ''}
+      ${canManage || isSelf ? `<button class="ghost small" data-reset-password="${u.id}">重置密码</button>` : ''}
+      ${canManage && !isSelf ? `<button class="soft small" data-toggle-user="${u.id}">${u.active === false ? '启用' : '停用'}</button><button class="ghost small" data-force-logout-user="${u.id}">强制下线</button>` : ''}
+      ${superAdmin && !isSelf ? `<button class="ghost small" data-delete-account-only="${u.id}">仅删除账号</button><button class="danger small" data-delete-account-data="${u.id}">删除账号及数据</button>` : ''}
     </div>
   </div>`;
 }
@@ -2007,7 +2234,7 @@ async function pullRemoteForAuth() {
       showToast('云端尚未初始化；请使用管理员账号登录后执行初始化');
       return true;
     }
-    state = composeStateFromDocuments(remote.data, null, []);
+    state = adoptRemoteState(composeStateFromDocuments(remote.data, null, []), state, syncMeta.lastSyncedAt).state;
     saveLocal(false);
     return true;
   } catch (err) {
@@ -2085,10 +2312,15 @@ function bindAuthPage() {
     const password = String(fd.get('password') || '');
     const confirmPassword = String(fd.get('confirmPassword') || '');
     const inputCode = String(fd.get('registrationCode') || '').trim();
+    const unitCode = normalizeUnitCode(fd.get('unitCode'));
     const requiredCode = String(state.registrationCode || '').trim();
     if (!requiredCode) { showToast('管理员尚未设置注册校验码，请联系管理员'); return; }
     if (inputCode !== requiredCode) { showToast('注册校验码不正确，请使用管理员最新设置的校验码'); return; }
     if (!displayName || !username) { showToast('请填写姓名和账号'); return; }
+    if (!unitCode) { showToast('请填写单位编号'); return; }
+    const liveUnits = activeUnits().filter(u => u.active !== false);
+    if (!liveUnits.length) { showToast('总管理员尚未设置单位编号，暂时无法注册，请联系总管理员'); return; }
+    if (!liveUnits.some(u => u.code === unitCode)) { showToast('单位编号不存在或已停用，请向总管理员确认'); return; }
     if (password.length < 4) { showToast('密码至少 4 位'); return; }
     if (password !== confirmPassword) { showToast('两次密码不一致'); return; }
     if ((state.users || []).some(u => normalizeUsername(u.username) === username)) { showToast('该账号已存在'); return; }
@@ -2099,18 +2331,19 @@ function bindAuthPage() {
       username,
       displayName,
       role: 'user',
+      unitCode,
       memberId,
       passwordHash: await hashPassword(password),
       active: true,
       createdAt: now,
       updatedAt: now
     };
-    const member = { id: memberId, name: displayName, role: '成员', active: true, createdAt: now, updatedAt: now };
+    const member = { id: memberId, name: displayName, role: '成员', unitCode, active: true, createdAt: now, updatedAt: now };
     try {
       await registerUserOnRemote(user, member);
     } catch (err) {
       console.error(err);
-      showToast(String(err?.message || '').includes('已存在') ? '该账号已存在' : '注册写入云端失败，请稍后重试');
+      showToast(String(err?.message || '').includes('已存在') ? '该账号已存在' : String(err?.message || '').includes('单位编号') ? String(err.message) : '注册写入云端失败，请稍后重试');
       return;
     }
     let remoteAccountSession;
@@ -2142,6 +2375,18 @@ function closeSmartSelects(except = null) {
 }
 function smartSelectCurrentOption(select) {
   return [...(select?.options || [])].find(option => option.value === select.value) || select?.options?.[select?.selectedIndex] || null;
+}
+function positionSmartMenu(wrapper, trigger, menu) {
+  // 菜单默认靠右对齐，放在屏幕左侧的下拉框上会伸出屏幕；这里按触发按钮和屏幕边界重新计算左边距
+  menu.style.left = ''; menu.style.right = '';
+  const vw = document.documentElement.clientWidth || window.innerWidth;
+  const margin = 12;
+  const tr = trigger.getBoundingClientRect();
+  const wr = wrapper.getBoundingClientRect();
+  const mw = Math.min(menu.getBoundingClientRect().width || menu.offsetWidth || 260, vw - margin * 2);
+  const left = Math.max(margin, Math.min(tr.left, vw - mw - margin));
+  menu.style.left = `${Math.round(left - wr.left)}px`;
+  menu.style.right = 'auto';
 }
 function enhanceSelectControl(select, { icon = '选', compact = false, wideMenu = false, menuLabel = '请选择' } = {}) {
   if (!select || select.dataset.smartEnhanced === 'true') return;
@@ -2243,6 +2488,7 @@ function enhanceSelectControl(select, { icon = '选', compact = false, wideMenu 
     }
     wrapper.classList.add('is-open');
     trigger.setAttribute('aria-expanded', 'true');
+    positionSmartMenu(wrapper, trigger, menu);
     const rect = trigger.getBoundingClientRect();
     const estimated = Math.min(menu.scrollHeight || 260, 330);
     wrapper.classList.toggle('opens-up', window.innerHeight - rect.bottom < estimated + 18 && rect.top > estimated);
@@ -2374,6 +2620,7 @@ function enhanceTemporalControl(input, { mode = input?.type === 'month' ? 'month
 }
 function refreshTemporalControl(input) { input?.__refreshTemporal?.(); }
 function enhanceReportControls() {
+  document.querySelectorAll('[data-unit-filter]').forEach(el => enhanceSelectControl(el, { icon: '单', compact: true, wideMenu: true, menuLabel: '选择单位' }));
   enhanceSelectControl(document.getElementById('recordMemberSelect'), { icon: '人', menuLabel: '选择记录成员' });
   enhanceSelectControl(document.getElementById('recordTypeSelect'), { icon: '类', menuLabel: '选择业绩类型' });
   enhanceSelectControl(document.getElementById('dayMemberFilter'), { icon: '人', compact: true, wideMenu: true, menuLabel: '选择日报成员' });
@@ -2481,6 +2728,10 @@ function bindPage() {
     const el = document.getElementById(id);
     if (el) el.onchange = e => { window.__memberFilter = e.target.value; render(); };
   });
+  document.querySelectorAll('[data-unit-filter]').forEach(el => el.onchange = e => { window.__unitFilter = e.target.value; window.__memberFilter = 'all'; render(); });
+  document.querySelectorAll('[data-user-unit-filter]').forEach(el => el.onchange = e => { window.__userUnitFilter = e.target.value; render(); });
+  document.querySelectorAll('[data-user-filter-none]').forEach(b => b.onclick = () => { window.__userUnitFilter = UNIT_NONE; window.__moduleViews = { ...(window.__moduleViews || {}), settings: 'users' }; page = 'settings'; render(); });
+  document.querySelectorAll('[data-unit-focus]').forEach(b => b.onclick = () => { window.__unitFilter = b.dataset.unitFocus; window.__memberFilter = 'all'; window.__moduleViews = { ...(window.__moduleViews || {}), [page]: 'members' }; render(); window.scrollTo(0, 0); });
   const coreSummaryDatePicker = document.getElementById('coreSummaryDatePicker');
   if (coreSummaryDatePicker) coreSummaryDatePicker.onchange = e => { window.__coreSummaryDate = e.target.value || todayStr(); render(); };
   restoreRecordDraft();
@@ -2509,7 +2760,8 @@ function bindPage() {
     if (!requireAuth('请先登录后再记录业绩')) return;
     const fd = new FormData(recordForm);
     const user = currentUser();
-    const memberId = isAdmin(user) ? fd.get('memberId') : user.memberId;
+    const memberId = isManager(user) ? String(fd.get('memberId') || '') : user.memberId;
+    if (!inManagedScope(memberId, user)) { showToast('无权为该成员记录业绩'); return; }
     const typeId = String(fd.get('typeId') || '');
     const selectedType = typeById(typeId);
     if (!canMemberUseType(selectedType, memberId)) { showToast('请选择该成员可用的业绩类型'); return; }
@@ -2531,9 +2783,9 @@ function bindPage() {
     showToast('已保存，正在自动安全同步');
     clearRecordDraft();
     recordForm.reset();
-    if (recordForm.memberId) recordForm.memberId.value = isAdmin(user) ? (state.members[0]?.id || '') : user.memberId;
-    if (recordTypeSelect) recordTypeSelect.innerHTML = typeSelectOptions('', isAdmin(user) ? (state.members[0]?.id || '') : user.memberId, true, true);
-    { const poolHintEl = document.getElementById('recordPoolHintText'); if (poolHintEl) poolHintEl.textContent = typePoolHintText(isAdmin(user) ? (state.members[0]?.id || '') : user.memberId); }
+    if (recordForm.memberId) recordForm.memberId.value = defaultRecordMemberId(user);
+    if (recordTypeSelect) recordTypeSelect.innerHTML = typeSelectOptions('', defaultRecordMemberId(user), true, true);
+    { const poolHintEl = document.getElementById('recordPoolHintText'); if (poolHintEl) poolHintEl.textContent = typePoolHintText(defaultRecordMemberId(user)); }
     refreshEnhancedSelect(recordMemberSelect);
     refreshEnhancedSelect(recordTypeSelect);
     updateRecordPriceHint();
@@ -2750,17 +3002,21 @@ function bindPage() {
   }
   const addMemberBtn = document.getElementById('addMemberBtn');
   if (addMemberBtn) addMemberBtn.onclick = () => {
-    if (!isAdmin()) { showToast('只有管理员可以新增成员'); return; }
+    if (!isManager()) { showToast('只有管理员可以新增成员'); return; }
     const name = prompt('请输入成员姓名，例如：崔子坤'); if (!name) return;
     const role = prompt('请输入岗位/备注，例如：客户经理', '客户经理') || '';
+    let unitCode = isUnitAdmin() ? normalizeUnitCode(currentUser().unitCode) : '';
+    if (isSuperAdmin()) {
+      const input = normalizeUnitCode(prompt('请输入所属单位编号（可留空，之后再分配）', '') || '');
+      if (input && !unitByCode(input)) { showToast('单位编号不存在，已按“未分配单位”添加'); } else unitCode = input;
+    }
     const createdAt = new Date().toISOString();
-    state.members.push({ id: uid(), name, role, active: true, createdAt, updatedAt: createdAt });
+    state.members.push({ id: uid(), name, role, unitCode, active: true, createdAt, updatedAt: createdAt });
     saveLocal(); render();
   };
   document.querySelectorAll('[data-reset-password]').forEach(b => b.onclick = async () => {
-    if (!isAdmin()) return;
     const u = state.users.find(x => x.id === b.dataset.resetPassword);
-    if (!u) return;
+    if (!u || !(canManageUser(u) || u.id === currentUser()?.id)) { showToast('无权操作该账号'); return; }
     const pwd = prompt(`请输入 ${u.displayName || u.username} 的新密码（至少 4 位）`);
     if (!pwd) return;
     if (pwd.length < 4) { showToast('密码至少 4 位'); return; }
@@ -2769,9 +3025,8 @@ function bindPage() {
     saveLocal(); render(); showToast('密码已重置');
   });
   document.querySelectorAll('[data-toggle-user]').forEach(b => b.onclick = async () => {
-    if (!isAdmin()) return;
     const u = state.users.find(x => x.id === b.dataset.toggleUser);
-    if (!u || u.id === currentUser()?.id) return;
+    if (!u || u.id === currentUser()?.id || !canManageUser(u)) return;
     u.active = u.active === false;
     u.updatedAt = new Date().toISOString();
     saveLocal();
@@ -2782,9 +3037,8 @@ function bindPage() {
     render(); showToast(u.active ? '账号已启用' : '账号已停用并强制下线');
   });
   document.querySelectorAll('[data-force-logout-user]').forEach(b => b.onclick = async () => {
-    if (!isAdmin()) return;
     const u = state.users.find(x => x.id === b.dataset.forceLogoutUser);
-    if (!u || u.id === currentUser()?.id) return;
+    if (!u || u.id === currentUser()?.id || !canManageUser(u)) return;
     if (!confirm(`确定强制下线“${u.displayName || u.username}”吗？`)) return;
     try {
       await forceReleaseAccountSessionForUser(u.id);
@@ -2794,13 +3048,72 @@ function bindPage() {
       showToast(`强制下线失败：${String(err?.message || '请检查网络').slice(0, 70)}`);
     }
   });
-  document.querySelectorAll('[data-toggle-role]').forEach(b => b.onclick = () => {
-    if (!isAdmin()) return;
-    const u = state.users.find(x => x.id === b.dataset.toggleRole);
-    if (!u || u.id === currentUser()?.id) return;
-    u.role = u.role === 'admin' ? 'user' : 'admin';
-    u.updatedAt = new Date().toISOString();
-    saveLocal(); render(); showToast('账号角色已更新');
+  document.querySelectorAll('[data-user-unit]').forEach(sel => sel.onchange = () => {
+    if (!isSuperAdmin()) return;
+    const u = state.users.find(x => x.id === sel.dataset.userUnit); if (!u) return;
+    const code = normalizeUnitCode(sel.value);
+    if (code && !unitByCode(code)) { showToast('单位编号不存在'); render(); return; }
+    if (!code && u.role === 'unit_admin') { showToast('二级管理员必须属于一个单位，请先改为普通用户'); render(); return; }
+    setUserUnit(u, code); saveLocal(); render();
+    showToast(code ? `已将 ${u.displayName || u.username} 分配到 ${unitLabel(code)}` : '已设为未分配单位');
+  });
+  document.querySelectorAll('[data-user-role]').forEach(sel => sel.onchange = () => {
+    if (!isSuperAdmin()) return;
+    const u = state.users.find(x => x.id === sel.dataset.userRole);
+    if (!u || u.id === currentUser()?.id) { render(); return; }
+    const role = ['admin', 'unit_admin', 'user'].includes(sel.value) ? sel.value : 'user';
+    if (role === 'unit_admin' && !normalizeUnitCode(u.unitCode)) { showToast('请先为该用户分配单位编号，再设为二级管理员'); render(); return; }
+    if (u.role === 'admin' && role !== 'admin' && activeAdminCount() <= 1) { showToast('不能降级最后一个一级管理员'); render(); return; }
+    u.role = role; u.updatedAt = new Date().toISOString();
+    const m = memberById(u.memberId); if (m) { m.role = role === 'admin' ? '管理员' : role === 'unit_admin' ? '单位管理员' : '成员'; m.updatedAt = u.updatedAt; }
+    saveLocal(); render(); showToast(`账号角色已更新为${roleLabel(role)}`);
+  });
+  document.querySelectorAll('[data-member-unit]').forEach(sel => sel.onchange = () => {
+    if (!isSuperAdmin()) return;
+    const m = state.members.find(x => x.id === sel.dataset.memberUnit); if (!m) return;
+    if (state.users.some(u => u.memberId === m.id)) { showToast('该成员关联登录账号，请在「用户账号管理」中分配单位'); render(); return; }
+    const code = normalizeUnitCode(sel.value);
+    if (code && !unitByCode(code)) { showToast('单位编号不存在'); render(); return; }
+    m.unitCode = code; m.updatedAt = new Date().toISOString();
+    saveLocal(); render(); showToast('成员所属单位已更新');
+  });
+  const unitForm = document.getElementById('unitForm');
+  if (unitForm) unitForm.onsubmit = e => {
+    e.preventDefault();
+    if (!isSuperAdmin()) return;
+    const fd = new FormData(unitForm);
+    const code = normalizeUnitCode(fd.get('code'));
+    const name = String(fd.get('name') || '').trim();
+    if (!validUnitCode(code)) { showToast('单位编号只能由字母、数字、- 或 _ 组成，最长 20 位'); return; }
+    const now = new Date().toISOString();
+    const existing = (state.units || []).find(u => u.code === code);
+    if (existing && !existing.deletedAt) { showToast('该单位编号已存在'); return; }
+    if (existing) Object.assign(existing, { name, active: true, deletedAt: '', updatedAt: now });
+    else state.units.push({ id: code, code, name, active: true, createdAt: now, updatedAt: now, deletedAt: '' });
+    saveLocal(); render(); showToast(`单位 ${code} 已添加`);
+  };
+  document.querySelectorAll('[data-unit-rename]').forEach(b => b.onclick = () => {
+    if (!isSuperAdmin()) return;
+    const u = unitByCode(b.dataset.unitRename); if (!u) return;
+    const name = prompt(`请输入单位 ${u.code} 的名称`, u.name || ''); if (name === null) return;
+    u.name = name.trim(); u.updatedAt = new Date().toISOString(); saveLocal(); render();
+  });
+  document.querySelectorAll('[data-unit-toggle]').forEach(b => b.onclick = () => {
+    if (!isSuperAdmin()) return;
+    const u = unitByCode(b.dataset.unitToggle); if (!u) return;
+    u.active = u.active === false; u.updatedAt = new Date().toISOString(); saveLocal(); render();
+    showToast(u.active ? `单位 ${u.code} 已启用` : `单位 ${u.code} 已停用，不能再用于注册`);
+  });
+  document.querySelectorAll('[data-unit-delete]').forEach(b => b.onclick = () => {
+    if (!isSuperAdmin()) return;
+    const u = unitByCode(b.dataset.unitDelete); if (!u) return;
+    if ((state.users || []).some(x => normalizeUnitCode(x.unitCode) === u.code) || (state.members || []).some(m => memberUnitCode(m.id) === u.code)) { showToast('该单位下仍有人员，请先把人员分配到其他单位'); return; }
+    if (!confirm(`确定删除单位 ${u.code}${u.name ? '（' + u.name + '）' : ''} 吗？`)) return;
+    u.deletedAt = new Date().toISOString(); u.active = false; u.updatedAt = u.deletedAt;
+    saveLocal(); render(); showToast('单位已删除');
+  });
+  document.querySelectorAll('[data-unit-view]').forEach(b => b.onclick = () => {
+    window.__userUnitFilter = b.dataset.unitView; window.__moduleViews = { ...(window.__moduleViews || {}), settings: 'users' }; render(); window.scrollTo(0, 0);
   });
   document.querySelectorAll('[data-delete-account-only]').forEach(b => b.onclick = async () => {
     await requestPermanentUserDeletion(b.dataset.deleteAccountOnly, 'account_only');
@@ -2865,7 +3178,16 @@ function bindPage() {
     saveLocal(); changePasswordForm.reset(); showToast('密码已修改');
   };
   const logoutBtn = document.getElementById('logoutBtn');
-  if (logoutBtn) logoutBtn.onclick = async () => { logoutBtn.disabled = true; await logoutCurrentAccount(); };
+  if (logoutBtn) logoutBtn.onclick = async () => {
+    logoutBtn.disabled = true;
+    if (syncMeta.pending && cloudReady()) {
+      showToast('正在上传尚未同步的数据…');
+      await pushToYunduan(false);
+      let guard = 0; while (syncInFlight && guard++ < 40) await new Promise(r => setTimeout(r, 250));
+      if (syncMeta.pending && !confirm('仍有数据尚未上传到云端。\n\n现在退出后，这些数据只保存在本机，换设备登录将看不到。确定仍要退出吗？')) { logoutBtn.disabled = false; return; }
+    }
+    await logoutCurrentAccount();
+  };
   const configForm = document.getElementById('configForm');
   if (configForm) configForm.onsubmit = async e => {
     e.preventDefault();
@@ -2974,19 +3296,23 @@ function bindPage() {
   if (openManagerBtn) openManagerBtn.onclick = openManager;
   bindManagerPage();
   document.querySelectorAll('[data-review]').forEach(b => b.onclick = () => {
-    if (!isAdmin()) return;
+    if (!isManager()) return;
     const r=state.records.find(x=>x.id===b.dataset.review);
-    if (!r || r.reviewStatus !== 'pending') return;
+    if (!r || r.reviewStatus !== 'pending' || !canAccessRecord(r)) return;
     r.reviewStatus=b.dataset.decision==='approved'?'approved':'rejected';
     r.reviewedBy=currentUser().id; r.reviewedAt=new Date().toISOString(); r.updatedAt=r.reviewedAt;
     saveLocal(); render();
   });
+  const toolMonthInput = document.getElementById('toolMonth');
+  if (toolMonthInput) toolMonthInput.onchange = () => { window.__toolMonth = toolMonthInput.value; };
+  const toolUnitSelect = document.getElementById('toolUnit');
+  if (toolUnitSelect) { toolUnitSelect.onchange = () => { window.__toolUnit = toolUnitSelect.value; }; enhanceSelectControl(toolUnitSelect, { icon: '单', wideMenu: true, menuLabel: '选择调取单位' }); }
   const exportMonthlySummaryBtn = document.getElementById('exportMonthlySummaryBtn');
-  if (exportMonthlySummaryBtn) exportMonthlySummaryBtn.onclick = () => document.getElementById('useManagerOneTime')?.checked ? exportManagerCloud() : exportMonthlyAllSummaryExcel();
+  if (exportMonthlySummaryBtn) exportMonthlySummaryBtn.onclick = () => document.getElementById('useManagerOneTime')?.checked ? exportManagerCloud(toolManagerScope()) : exportMonthlyAllSummaryExcel();
   const exportExcelBtn = document.getElementById('exportExcelBtn');
-  if (exportExcelBtn) exportExcelBtn.onclick = () => document.getElementById('useManagerOneTime')?.checked ? exportManagerCloud(isAdmin()?'all':'self') : exportExcel();
+  if (exportExcelBtn) exportExcelBtn.onclick = () => document.getElementById('useManagerOneTime')?.checked ? exportManagerCloud(toolManagerScope()) : exportExcel();
   const exportCsvBtn = document.getElementById('exportCsvBtn');
-  if (exportCsvBtn) exportCsvBtn.onclick = () => document.getElementById('useManagerOneTime')?.checked ? exportManagerCloud(isAdmin()?'all':'self') : exportCsv();
+  if (exportCsvBtn) exportCsvBtn.onclick = () => document.getElementById('useManagerOneTime')?.checked ? exportManagerCloud(toolManagerScope()) : exportCsv();
   const exportTxtBtn = document.getElementById('exportTxtBtn');
   if (exportTxtBtn) exportTxtBtn.onclick = () => { window.__oneTimeManager = !!document.getElementById('useManagerOneTime')?.checked; exportTxt(); };
   const clearBtn = document.getElementById('clearBtn');
@@ -3295,7 +3621,8 @@ async function logoutCurrentAccount() {
   showToast(released ? '已退出登录，账号可在其他设备登录' : '已退出本机；联网后将自动释放账号登录状态');
 }
 async function forceReleaseAccountSessionForUser(userId) {
-  if (!isAdmin()) throw new Error('只有管理员可以强制下线账号');
+  if (!isManager()) throw new Error('只有管理员可以强制下线账号');
+  if (!canManageUser((state.users || []).find(u => u.id === userId))) throw new Error('无权强制下线该账号');
   if (!userId) throw new Error('未找到账号');
   if (navigator.onLine === false) throw new Error('强制下线需要联网');
   await releaseRemoteAccountSession({}, userId);
@@ -3334,9 +3661,11 @@ async function permanentlyDeleteUser(userId, mode) {
     }
     await deleteRemoteJson(oldUserPath, `delete user data file ${freshTarget.id}`);
     const bundle = await fetchRemoteBundle(admin);
-    if (bundle) state = bundle.state;
+    let keepPending = false;
+    if (bundle) { const adopted = adoptRemoteState(bundle.state, state, syncMeta.lastSyncedAt); state = adopted.state; keepPending = adopted.preserved > 0; }
     saveLocal(false);
-    saveSyncMeta({ pending: false, status: 'synced', lastSyncedAt: new Date().toISOString(), lastError: '' });
+    saveSyncMeta(keepPending ? { pending: true, status: 'pending', lastError: '' } : { pending: false, status: 'synced', lastSyncedAt: new Date().toISOString(), lastError: '' });
+    if (keepPending) syncQueued = true;
     render();
     return true;
   } catch (err) {
@@ -3369,7 +3698,7 @@ function mergeDeletionTombstones(remoteItems = [], localItems = []) {
   return mergeLatestById(remoteItems || [], localItems || []);
 }
 function syntheticOwnerForMember(member = {}) {
-  return { id: `memberfile_${member.id}`, memberId: member.id, displayName: member.name || '成员', synthetic: true };
+  return { id: `memberfile_${member.id}`, memberId: member.id, displayName: member.name || '成员', unitCode: normalizeUnitCode(member.unitCode), role: 'user', synthetic: true };
 }
 function activeAdminCount() {
   return (state.users || []).filter(u => u.role === 'admin' && u.active !== false).length;
@@ -3444,6 +3773,7 @@ function buildPublicDocument(source = state) {
     settings: { amountVisibility: ['all','own','hidden'].includes(source.settings?.amountVisibility) ? source.settings.amountVisibility : 'all' },
     users: (source.users || []).map(u => ({ ...u })),
     members: (source.members || []).map(m => ({ ...m })),
+    units: (source.units || []).map(x => ({ ...x })),
     deletedUsers: (source.deletedUsers || []).map(x => ({ ...x })),
     deletedMembers: (source.deletedMembers || []).map(x => ({ ...x })),
     globalTypes: (source.types || []).filter(isGlobalType).map(typeWithoutPrice),
@@ -3451,6 +3781,20 @@ function buildPublicDocument(source = state) {
     performanceManager: normalizeManager(source.performanceManager),
     updatedAt: new Date().toISOString()
   };
+}
+function mergePricingDocuments(remoteDoc, localDoc) {
+  // 单价按类型合并：时间更新者优先；本机没有价格时绝不覆盖云端已有价格，避免“定价丢失”
+  const prices = { ...((remoteDoc && remoteDoc.prices) || {}) };
+  const has = x => x && x.price !== null && x.price !== undefined && x.price !== '' && Number.isFinite(Number(x.price));
+  Object.entries((localDoc && localDoc.prices) || {}).forEach(([id, lp]) => {
+    const rp = prices[id];
+    if (!rp) { prices[id] = lp; return; }
+    const lt = String(lp.pricingUpdatedAt || ''), rt = String(rp.pricingUpdatedAt || '');
+    if (has(lp) && (!has(rp) || lt >= rt)) prices[id] = { ...rp, ...lp };
+    else if (!has(lp) && has(rp)) prices[id] = { ...lp, price: rp.price, pricingUpdatedAt: rp.pricingUpdatedAt || '', pricingUpdatedBy: rp.pricingUpdatedBy || '' };
+    else prices[id] = { ...rp, reviewRequired: lp.reviewRequired };
+  });
+  return { ...(remoteDoc || {}), ...(localDoc || {}), version: 10, prices, updatedAt: new Date().toISOString() };
 }
 function buildPricingDocument(source = state) {
   const prices = {};
@@ -3467,6 +3811,28 @@ function buildPricingDocument(source = state) {
 function emptyUserDocument(user) {
   return { version: 10, userId: user?.id || '', memberId: user?.memberId || '', personalTypes: [], records: [], deletedRecords: [], updatedAt: new Date().toISOString() };
 }
+function mergeUnitAdminPublicDocument(remoteDoc, localState, user) {
+  if (!remoteDoc) return null;
+  const unit = normalizeUnitCode(user.unitCode);
+  const localUsers = new Map((localState.users || []).map(u => [u.id, u]));
+  const users = (remoteDoc.users || []).map(u => {
+    const lu = localUsers.get(u.id);
+    if (!lu) return u;
+    if (u.id === user.id) return { ...u, passwordHash: lu.passwordHash, updatedAt: lu.updatedAt || new Date().toISOString() };
+    if (u.role === 'user' && normalizeUnitCode(u.unitCode) === unit && itemStamp(lu) > itemStamp(u)) return { ...u, passwordHash: lu.passwordHash, active: lu.active !== false, updatedAt: lu.updatedAt };
+    return u;
+  });
+  const deletedMemberMap = tombstoneMap(remoteDoc.deletedMembers || []);
+  const remoteMembers = remoteDoc.members || [];
+  const remoteIds = new Set(remoteMembers.map(m => m.id));
+  const localMembers = new Map((localState.members || []).map(m => [m.id, m]));
+  const members = remoteMembers.map(m => {
+    const lm = localMembers.get(m.id);
+    return lm && normalizeUnitCode(m.unitCode) === unit && itemStamp(lm) > itemStamp(m) ? { ...m, name: lm.name, role: lm.role, active: lm.active !== false, updatedAt: lm.updatedAt } : m;
+  }).concat((localState.members || []).filter(m => !remoteIds.has(m.id) && normalizeUnitCode(m.unitCode) === unit && !deletedMemberMap.has(m.id)).map(m => ({ ...m })));
+  return { ...remoteDoc, users, members, updatedAt: new Date().toISOString() };
+}
+
 function dataOwnersFromPublic(publicDoc = {}) {
   const deletedUsers = tombstoneMap(publicDoc.deletedUsers || []);
   const deletedMembers = tombstoneMap(publicDoc.deletedMembers || []);
@@ -3521,8 +3887,9 @@ function mergeAdminPublicDocument(remoteDoc, localDoc) {
   const members = mergeLatestById(remoteDoc.members || [], localDoc.members || []).filter(m => survivesTombstone(m, deletedMemberMap));
   const globalTypes = mergeLatestById(remoteDoc.globalTypes || remoteDoc.types || [], localDoc.globalTypes || []);
   const coreSummaries = mergeLatestById(remoteDoc.coreSummaries || [], localDoc.coreSummaries || []);
+  const units = mergeLatestById(remoteDoc.units || [], localDoc.units || []);
   const performanceManager = String(localDoc.performanceManager?.updatedAt || '') > String(remoteDoc.performanceManager?.updatedAt || '') ? normalizeManager(localDoc.performanceManager) : normalizeManager(remoteDoc.performanceManager);
-  return { ...remoteDoc, ...localDoc, users, members, deletedUsers, deletedMembers, globalTypes, coreSummaries, performanceManager, updatedAt: new Date().toISOString() };
+  return { ...remoteDoc, ...localDoc, users, members, units, deletedUsers, deletedMembers, globalTypes, coreSummaries, performanceManager, updatedAt: new Date().toISOString() };
 }
 function mergeUserPublicDocument(remoteDoc, localState, user) {
   if (!remoteDoc) return null;
@@ -3557,6 +3924,7 @@ function composeStateFromDocuments(publicDoc, pricingDoc, userDocs = []) {
     settings: pub.settings || { amountVisibility: 'all' },
     users: pub.users || [],
     members: pub.members || [],
+    units: pub.units || [],
     deletedUsers: pub.deletedUsers || [],
     deletedMembers: pub.deletedMembers || [],
     types,
@@ -3613,8 +3981,10 @@ async function pullFromYunduan(showMessages = true) {
   if (!requireAuth('请先登录后再拉取数据')) return false;
   if (!checkConfig()) return false;
   if (syncInFlight) return false;
+  if (syncMeta.pending) return pushToYunduan(showMessages);   // 本机有尚未上传的修改：先上传（上传完成后会取回云端最新数据），避免拉取覆盖本机修改
   if (!(await ensureCurrentAccountSession({ touch: true, showMessage: showMessages }))) return false;
   syncInFlight = true;
+  const startRev = localRev;
   saveSyncMeta({ status: 'syncing', lastError: '' });
   try {
     if (showMessages) showToast('正在拉取分文件云端数据…');
@@ -3625,8 +3995,15 @@ async function pullFromYunduan(showMessages = true) {
       if (showMessages) showToast(isAdmin(userBefore) ? '云端尚未初始化，可点击“初始化 / 安全同步”' : '云端尚未初始化，请联系管理员');
       return false;
     }
-    state = bundle.state;
+    const adopted = adoptRemoteState(bundle.state, state, syncMeta.lastSyncedAt);
+    state = adopted.state;
     saveLocal(false);
+    if (localRev !== startRev || adopted.preserved > 0) {
+      // 拉取期间用户又修改了数据：云端数据已合并进来，本机新修改保留并立即上传
+      saveSyncMeta({ pending: true, status: 'pending', lastError: '' });
+      syncQueued = true;
+      return true;
+    }
     const stillUser = (state.users || []).find(u => u.id === userBefore?.id && u.active !== false);
     if (!stillUser) { clearSession(); page = 'auth'; }
     saveSyncMeta({ pending: false, status: 'synced', lastSyncedAt: new Date().toISOString(), lastError: '' });
@@ -3640,19 +4017,195 @@ async function pullFromYunduan(showMessages = true) {
     return false;
   } finally {
     syncInFlight = false;
+    if (syncQueued && currentUser()) { syncQueued = false; setTimeout(() => pushToYunduan(false), 250); }
   }
+}
+function syncFeedback(kind, msg = '', opts = {}) {
+  let el = document.getElementById('syncSnack');
+  if (!el) {
+    el = document.createElement('div'); el.id = 'syncSnack'; el.className = 'sync-snack';
+    el.setAttribute('role', 'status'); el.setAttribute('aria-live', 'polite');
+    document.body.appendChild(el);
+  }
+  clearTimeout(syncSnackTimer);
+  if (kind === 'hide') { el.classList.remove('show'); return; }
+  const icon = { syncing: '<i class="snack-spin"></i>', ok: '<b class="snack-ico ok">✓</b>', error: '<b class="snack-ico err">!</b>', info: '<b class="snack-ico info">i</b>' }[kind] || '';
+  el.className = `sync-snack show ${kind}`;
+  el.innerHTML = `${icon}<span class="snack-text">${safeHtml(msg)}</span>${opts.retry ? '<button type="button" class="snack-btn" id="syncSnackRetry">立即重试</button>' : ''}${kind === 'error' ? '<button type="button" class="snack-close" id="syncSnackClose" aria-label="关闭">✕</button>' : ''}`;
+  const retry = el.querySelector('#syncSnackRetry');
+  if (retry) retry.onclick = () => { syncFeedback('syncing', '正在重试上传…'); pushToYunduan(false); };
+  const close = el.querySelector('#syncSnackClose');
+  if (close) close.onclick = () => el.classList.remove('show');
+  if (kind === 'ok' || kind === 'info') syncSnackTimer = setTimeout(() => el.classList.remove('show'), opts.duration || 2800);
+}
+function scheduleSyncRetry() {
+  clearTimeout(syncRetryTimer);
+  syncRetryCount += 1;
+  const delay = [5000, 15000, 45000, 120000][Math.min(syncRetryCount - 1, 3)];
+  if (currentUser() && cloudReady()) syncRetryTimer = setTimeout(() => { if (syncMeta.pending && !syncInFlight) pushToYunduan(false); }, delay);
+  return delay;
+}
+function adoptRemoteState(remoteState, localState, since) {
+  // 返回 { state, preserved }：以云端快照为基础，把“上次成功同步之后本机新增/修改、但云端尚未包含”的内容合并回来。
+  // 任何会用云端数据替换本机数据的地方都必须经过这里，才能保证连续多次修改不会被覆盖丢失。
+  const cutoff = String(since || '');
+  const stamp = x => String(x?.updatedAt || x?.deletedAt || x?.createdAt || '');
+  const changed = x => stamp(x) >= cutoff;
+  const out = { ...remoteState };
+  let preserved = 0;
+  const mergeBy = key => {
+    const map = new Map((remoteState[key] || []).map(i => [i.id, i]));
+    (localState[key] || []).forEach(li => {
+      if (!li?.id || !changed(li)) return;
+      const ri = map.get(li.id);
+      if (!ri) { map.set(li.id, li); preserved++; }
+      else if (stamp(li) > stamp(ri)) { map.set(li.id, { ...ri, ...li }); preserved++; }
+    });
+    out[key] = Array.from(map.values());
+  };
+  ['records', 'members', 'units', 'coreSummaries'].forEach(mergeBy);
+  // 用户账号：只合并本机较新的改动（如本人改密码）；角色/单位等管理员改动同样按时间戳较新者保留
+  mergeBy('users');
+  // 类型与单价：单价按 pricingUpdatedAt 判断，其余字段按 updatedAt 判断
+  const typeMap = new Map((remoteState.types || []).map(t => [t.id, t]));
+  (localState.types || []).forEach(lt => {
+    const rt = typeMap.get(lt.id);
+    if (!rt) { if (changed(lt)) { typeMap.set(lt.id, lt); preserved++; } return; }
+    let merged = rt, used = false;
+    if (changed(lt) && stamp(lt) > stamp(rt)) { merged = { ...rt, ...lt, price: rt.price, pricingUpdatedAt: rt.pricingUpdatedAt, pricingUpdatedBy: rt.pricingUpdatedBy }; used = true; }
+    const lp = String(lt.pricingUpdatedAt || ''), rp = String(rt.pricingUpdatedAt || '');
+    if (lt.price !== null && lt.price !== undefined && lp >= cutoff && (lp > rp || rt.price === null || rt.price === undefined)) {
+      merged = { ...merged, price: lt.price, pricingUpdatedAt: lt.pricingUpdatedAt, pricingUpdatedBy: lt.pricingUpdatedBy }; used = true;
+    }
+    if (used) { typeMap.set(lt.id, merged); preserved++; }
+  });
+  out.types = Array.from(typeMap.values());
+  // 删除记录：本机新产生的删除标记要保留，并同步从记录中移除
+  const tombs = new Map((remoteState.deletedRecords || []).map(t => [t.id, t]));
+  (localState.deletedRecords || []).forEach(t => { if (t?.id && changed(t) && !tombs.has(t.id)) { tombs.set(t.id, t); preserved++; } });
+  out.deletedRecords = Array.from(tombs.values());
+  out.records = (out.records || []).filter(r => !tombs.has(r.id) || stamp(tombs.get(r.id)) < stamp(r));
+  // 业绩类型池
+  const pools = { ...(remoteState.typePools || {}) };
+  Object.entries(localState.typePools || {}).forEach(([mid, e]) => {
+    if (e && String(e.updatedAt || '') >= cutoff && String(e.updatedAt || '') > String(pools[mid]?.updatedAt || '')) { pools[mid] = e; preserved++; }
+  });
+  out.typePools = pools;
+  return { state: out, preserved };
+}
+function collectPendingChanges(user, since) {
+  // 本次需要上传的内容：上次完整同步之后，本机新增或修改的记录、删除、单价及其他设置。首次同步（没有同步时间）不统计条数。
+  const cutoff = String(since || '');
+  if (!cutoff) return null;
+  const stamp = x => String(x?.updatedAt || x?.deletedAt || x?.createdAt || '');
+  const items = [];
+  const scopeIds = new Set(managedMembers(user).map(m => m.id));
+  accessibleRecords(state.records || [], user).forEach(r => { if (stamp(r) >= cutoff) items.push({ kind: 'record', id: r.id, stamp: stamp(r) }); });
+  (state.deletedRecords || []).forEach(t => { if (stamp(t) >= cutoff && (isSuperAdmin(user) || scopeIds.has(t.memberId))) items.push({ kind: 'delete', id: t.id }); });
+  if (isSuperAdmin(user)) (state.types || []).filter(isGlobalType).forEach(t => { if (typePrice(t) !== null && String(t.pricingUpdatedAt || '') >= cutoff) items.push({ kind: 'price', id: t.id, stamp: String(t.pricingUpdatedAt), price: typePrice(t) }); });
+  (state.types || []).forEach(t => {
+    const own = !isGlobalType(t) && typeOwnerId(t) === user.memberId;
+    const adminGlobal = isSuperAdmin(user) && isGlobalType(t) && stamp(t) !== String(t.pricingUpdatedAt || '');
+    if ((own || adminGlobal) && stamp(t) >= cutoff) items.push({ kind: 'setting', coll: 'types', id: t.id, stamp: stamp(t) });
+  });
+  const pool = typePoolEntry(user.memberId);
+  if (pool && String(pool.updatedAt || '') >= cutoff) items.push({ kind: 'setting', coll: 'typePools', id: user.memberId, stamp: String(pool.updatedAt) });
+  (state.users || []).forEach(u => { if ((u.id === user.id || (isManager(user) && canManageUser(u, user))) && stamp(u) >= cutoff) items.push({ kind: 'setting', coll: 'users', id: u.id, stamp: stamp(u) }); });
+  if (isManager(user)) {
+    (state.members || []).forEach(m => { if (scopeIds.has(m.id) && stamp(m) >= cutoff) items.push({ kind: 'setting', coll: 'members', id: m.id, stamp: stamp(m) }); });
+    if (isSuperAdmin(user)) { ['units', 'coreSummaries'].forEach(coll => (state[coll] || []).forEach(x => { if (stamp(x) >= cutoff) items.push({ kind: 'setting', coll, id: x.id, stamp: stamp(x) }); })); }
+  }
+  return items;
+}
+function summarizeChanges(items, bundle) {
+  if (!items || !items.length) return null;
+  const parts = { record: 0, delete: 0, price: 0, setting: 0 };
+  items.forEach(it => { parts[it.kind] += 1; });
+  let failed = 0;
+  if (bundle) {
+    const docs = bundle.userDocs || [];
+    const remoteRec = new Map();
+    docs.forEach(d => (d.records || []).forEach(r => remoteRec.set(r.id, String(r.updatedAt || r.createdAt || ''))));
+    const tombs = new Map(docs.flatMap(d => d.deletedRecords || []).map(x => [x.id, String(x.deletedAt || x.updatedAt || '')]));
+    const remoteTypes = new Map((bundle.state.types || []).map(t => [t.id, t]));
+    items.forEach(it => {
+      if (it.kind === 'record') {
+        const rs = remoteRec.get(it.id);
+        if (rs === undefined && !(tombs.has(it.id) && tombs.get(it.id) >= it.stamp)) failed += 1;
+      } else if (it.kind === 'price') {
+        const rt = remoteTypes.get(it.id);
+        if (!rt || typePrice(rt) === null || (typePrice(rt) !== it.price && String(rt.pricingUpdatedAt || '') < it.stamp)) failed += 1;
+      }
+    });
+  } else failed = items.length;
+  return { total: items.length, failed, success: items.length - failed, parts };
+}
+function describeChanges(summary) {
+  const names = { record: n => `${n} 条记录`, delete: n => `${n} 条删除`, price: n => `${n} 项单价`, setting: n => `${n} 项设置` };
+  const used = Object.keys(names).filter(k => summary.parts[k] > 0).map(k => names[k](summary.parts[k]));
+  return used.length === 1 ? used[0] : `${summary.total} 项（${used.join('、')}）`;
+}
+function formatSyncResult(summary, failedOverride) {
+  // 只反馈本次上传/修改的数量及成功、失败数，不显示总记录数
+  if (!summary) return { full: '', short: '' };
+  const failed = Math.min(summary.total, Math.max(summary.failed, failedOverride || 0));
+  const success = summary.total - failed;
+  return { full: `本次上传 ${describeChanges(summary)}，成功 ${success}，失败 ${failed}`, short: `上传 ${summary.total} 项，成功 ${success}，失败 ${failed}`, success, failed };
+}
+function verifyUploaded(user, bundle) {
+  // 上传后回读云端核对：本人（或管理范围内）的每条记录、管理员的每项单价都必须在云端可读到
+  const docs = bundle.userDocs || [];
+  const remoteIds = new Set(docs.flatMap(d => (d.records || []).map(r => r.id)));
+  const tomb = new Map(docs.flatMap(d => d.deletedRecords || []).map(x => [x.id, itemStamp(x)]));
+  const mine = accessibleRecords(state.records || [], user);
+  const missing = mine.filter(r => !remoteIds.has(r.id) && !(tomb.has(r.id) && tomb.get(r.id) >= itemStamp(r)));
+  let priceIssues = [], priceCount = 0;
+  if (isSuperAdmin(user)) {
+    const remoteTypes = new Map((bundle.state.types || []).map(t => [t.id, t]));
+    (state.types || []).filter(t => isGlobalType(t) && typePrice(t) !== null).forEach(t => {
+      priceCount += 1;
+      const rt = remoteTypes.get(t.id);
+      if (!rt || typePrice(rt) === null || (typePrice(rt) !== typePrice(t) && String(rt.pricingUpdatedAt || '') < String(t.pricingUpdatedAt || ''))) priceIssues.push(t.name);
+    });
+  }
+  if (missing.length || priceIssues.length) {
+    const parts = [];
+    if (missing.length) parts.push(`${missing.length} 条业绩记录`);
+    if (priceIssues.length) parts.push(`${priceIssues.length} 项单价（${priceIssues.slice(0, 3).join('、')}${priceIssues.length > 3 ? '等' : ''}）`);
+    const verifyError = new Error(`云端核对未通过：${parts.join('、')}尚未写入`);
+    verifyError.failCount = missing.length + priceIssues.length;
+    throw verifyError;
+  }
+  return { records: mine.length, prices: priceCount };
 }
 async function pushToYunduan(showMessages = true) {
   if (!requireAuth('请先登录后再同步数据')) return false;
   if (!checkConfig()) return false;
-  if (syncInFlight) return false;
+  if (syncInFlight) { syncQueued = true; return false; }   // 正在同步：记下来，结束后立刻补传，修改不会丢
   if (navigator.onLine === false) {
     saveSyncMeta({ pending: true, status: 'offline' });
     if (showMessages) showToast('当前离线，数据已保存在本机，联网后会自动同步');
+    else syncFeedback('info', '当前离线：数据已保存在本机，联网后会自动上传', { duration: 3800 });
     return false;
   }
-  if (!(await ensureCurrentAccountSession({ touch: true, showMessage: showMessages }))) return false;
+  if (!(await ensureCurrentAccountSession({ touch: true, showMessage: showMessages }))) {
+    // 被强制下线 / 其他设备登录时 currentUser() 已为空；否则就是网络或云端暂时不可用，必须提示并安排自动重试
+    if (currentUser() && syncMeta.pending) {
+      const delay = scheduleSyncRetry();
+      saveSyncMeta({ status: 'error', lastError: '等待重试' });
+      const items = collectPendingChanges(currentUser(), syncMeta.lastSyncedAt);
+      const res = items && items.length ? formatSyncResult({ total: items.length, failed: items.length, success: 0, parts: items.reduce((a, it) => { a[it.kind] += 1; return a; }, { record: 0, delete: 0, price: 0, setting: 0 }) }) : { full: '', short: '' };
+      syncFeedback('error', `上传未成功（第 ${syncRetryCount} 次）：${res.full ? res.full + '。' : ''}网络不稳定，数据已保存在本机，${Math.round(delay / 1000)} 秒后自动重试`, { retry: true, short: res.short });
+    }
+    return false;
+  }
   syncInFlight = true;
+  const uploading = !!syncMeta.pending;
+  const pendingItems = uploading ? collectPendingChanges(currentUser(), syncMeta.lastSyncedAt) : null;
+  let changeSummary = null;
+  const startRev = localRev;
+  let snackWait = null;
+  if (uploading && !showMessages) snackWait = setTimeout(() => syncFeedback('syncing', '正在上传到云端…'), 450);
   saveSyncMeta({ status: 'syncing', lastError: '' });
   try {
     if (showMessages) showToast('正在执行安全同步…');
@@ -3662,12 +4215,24 @@ async function pushToYunduan(showMessages = true) {
       await initializeSplitCloud();
     } else if (isAdmin(user)) {
       await updateRemoteJsonWithRetry(publicFilePath(), remote => mergeAdminPublicDocument(remote, buildPublicDocument(state)), 'update public configuration');
-      await updateRemoteJsonWithRetry(pricingFilePath(), () => buildPricingDocument(state), 'update administrator pricing');
+      await updateRemoteJsonWithRetry(pricingFilePath(), remote => mergePricingDocuments(remote, buildPricingDocument(state)), 'update administrator pricing');
       const latestPublic = await getRemoteJson(publicFilePath());
       const allUsers = dataOwnersFromPublic(latestPublic?.data || buildPublicDocument(state));
       for (const u of allUsers) {
-        const localDoc = buildUserDocument(u, state);
-        await updateRemoteJsonWithRetry(userFilePath(u), remote => mergeUserDocuments(remote, localDoc, state.types), `merge user data ${u.id}`);
+        await updateRemoteJsonWithRetry(userFilePath(u), remote => mergeUserDocuments(remote, buildUserDocument(u, state), state.types), `merge user data ${u.id}`);
+      }
+    } else if (isUnitAdmin(user)) {
+      const mergedUnit = mergeUnitAdminPublicDocument(publicRemote.data, state, user);
+      const remoteSelf = (publicRemote.data.users || []).find(u => u.id === user.id && u.active !== false);
+      if (!remoteSelf) throw new Error('账号已停用或不存在');
+      if (JSON.stringify(mergedUnit.users) !== JSON.stringify(publicRemote.data.users) || JSON.stringify(mergedUnit.members) !== JSON.stringify(publicRemote.data.members)) {
+        await updateRemoteJsonWithRetry(publicFilePath(), remote => mergeUnitAdminPublicDocument(remote, state, user), `update unit data ${user.id}`);
+      }
+      const latestPublic = await getRemoteJson(publicFilePath());
+      const unitCode = normalizeUnitCode(user.unitCode);
+      const owners = dataOwnersFromPublic(latestPublic?.data || {}).filter(u => u.id === user.id || (u.role !== 'admin' && u.role !== 'unit_admin' && normalizeUnitCode(u.unitCode) === unitCode));
+      for (const u of owners) {
+        await updateRemoteJsonWithRetry(userFilePath(u), remote => mergeUserDocuments(remote, buildUserDocument(u, state), state.types), `merge unit user data ${u.id}`);
       }
     } else {
       const mergedPublic = mergeUserPublicDocument(publicRemote.data, state, user);
@@ -3676,26 +4241,51 @@ async function pushToYunduan(showMessages = true) {
       if (JSON.stringify(mergedPublic.users) !== JSON.stringify(publicRemote.data.users)) {
         await updateRemoteJsonWithRetry(publicFilePath(), remote => mergeUserPublicDocument(remote, state, user), `update own password ${user.id}`);
       }
-      const localDoc = buildUserDocument(user, state);
-      await updateRemoteJsonWithRetry(userFilePath(user), remote => mergeUserDocuments(remote, localDoc, state.types), `merge own data ${user.id}`);
+      await updateRemoteJsonWithRetry(userFilePath(user), remote => mergeUserDocuments(remote, buildUserDocument(user, state), state.types), `merge own data ${user.id}`);
     }
     const bundle = await fetchRemoteBundle(user);
+    const concurrentEdit = localRev !== startRev;     // 同步进行中用户又修改了数据
     if (bundle) {
-      state = bundle.state;
+      changeSummary = summarizeChanges(pendingItems, bundle);
+      if (!concurrentEdit) verifyUploaded(user, bundle);   // 回读核对（逻辑不变），未通过会抛错并自动重试
+      const adopted = adoptRemoteState(bundle.state, state, syncMeta.lastSyncedAt);
+      state = adopted.state;
       saveLocal(false);
+      if (concurrentEdit || adopted.preserved > 0) {
+        // 仍有本机修改尚未写入云端：保留待同步状态，立刻再上传一次（不会丢，也不打断正在进行的录入）
+        clearTimeout(snackWait);
+        saveSyncMeta({ pending: true, status: 'pending', lastError: '' });
+        syncQueued = true;
+        if (uploading && !showMessages) syncFeedback('syncing', '检测到新的修改，继续上传…');
+        return true;
+      }
     }
+    syncRetryCount = 0; clearTimeout(syncRetryTimer);
+    clearTimeout(snackWait);
     saveSyncMeta({ pending: false, status: 'synced', lastSyncedAt: new Date().toISOString(), lastError: '' });
     render();
-    if (showMessages) showToast(isAdmin(user) ? '全部数据已安全同步' : '本人数据已安全同步');
+    if (showMessages) showToast(isAdmin(user) ? '全部数据已安全同步' : isUnitAdmin(user) ? '本单位数据已安全同步' : '本人数据已安全同步');
+    else if (uploading) {
+      const res = formatSyncResult(changeSummary);
+      syncFeedback('ok', res.full ? `已同步到云端：${res.full}` : '已同步到云端', { short: res.short || '已同步到云端' });
+    }
     return true;
   } catch (err) {
     console.error(err);
-    const message = String(err?.message || '同步失败').slice(0, 80);
-    saveSyncMeta({ pending: true, status: navigator.onLine === false ? 'offline' : 'error', lastError: message.includes('账号') ? message : '等待重试' });
-    if (showMessages) showToast(`同步失败：${message.includes('账号') ? message : '已保留本机数据，稍后可重试'}`);
+    clearTimeout(snackWait);
+    const message = String(err?.message || '同步失败').slice(0, 90);
+    const offline = navigator.onLine === false;
+    saveSyncMeta({ pending: true, status: offline ? 'offline' : 'error', lastError: message.includes('账号') || message.includes('核对') ? message : '等待重试' });
+    const delay = scheduleSyncRetry();
+    if (showMessages) showToast(`同步失败：${message.includes('账号') || message.includes('核对') ? message : '已保留本机数据，稍后可重试'}`);
+    // 失败反馈：本次需上传的项数、成功多少、失败多少（核对未通过时按实际失败数；网络不通时视为全部未成功）
+    const failSummary = changeSummary || (pendingItems && pendingItems.length ? { total: pendingItems.length, failed: pendingItems.length, success: 0, parts: pendingItems.reduce((a, it) => { a[it.kind] += 1; return a; }, { record: 0, delete: 0, price: 0, setting: 0 }) } : null);
+    const res = formatSyncResult(failSummary, err?.failCount || 0);
+    if (uploading || showMessages) syncFeedback('error', `上传未成功（第 ${syncRetryCount} 次）：${res.full ? res.full + '。' : ''}数据已保存在本机，${Math.round(delay / 1000)} 秒后自动重试。${message.includes('核对') ? message : ''}`, { retry: true, short: res.short });
     return false;
   } finally {
     syncInFlight = false;
+    if (syncQueued && currentUser()) { syncQueued = false; setTimeout(() => pushToYunduan(false), 250); }
   }
 }
 async function registerUserOnRemote(user, member) {
@@ -3703,6 +4293,9 @@ async function registerUserOnRemote(user, member) {
   await updateRemoteJsonWithRetry(publicFilePath(), remote => {
     if (!remote) throw new Error('云端尚未初始化，请联系管理员');
     if ((remote.users || []).some(u => normalizeUsername(u.username) === normalizeUsername(user.username))) throw new Error('该账号已存在');
+    const liveUnits = (remote.units || []).filter(x => !x.deletedAt && x.active !== false);
+    if (!liveUnits.length) throw new Error('总管理员尚未设置单位编号，暂时无法注册');
+    if (!liveUnits.some(x => normalizeUnitCode(x.code || x.id) === normalizeUnitCode(user.unitCode))) throw new Error('单位编号不存在或已停用，请向总管理员确认');
     createdPublic = { ...remote, users: [...(remote.users || []), user], members: [...(remote.members || []), member], updatedAt: new Date().toISOString() };
     return createdPublic;
   }, `register user ${user.id}`);
@@ -3723,6 +4316,7 @@ function normalizeData(d = {}) {
     id: m.id || uid(),
     name: m.name || `成员${idx + 1}`,
     role: m.role || '',
+    unitCode: normalizeUnitCode(m.unitCode),
     active: m.active !== false,
     createdAt: m.createdAt || now,
     updatedAt: m.updatedAt || m.createdAt || now,
@@ -3756,7 +4350,8 @@ function normalizeData(d = {}) {
     id: u.id || uid(),
     username: normalizeUsername(u.username || `user${idx + 1}`),
     displayName: u.displayName || u.name || u.username || `用户${idx + 1}`,
-    role: u.role === 'admin' ? 'admin' : 'user',
+    role: u.role === 'admin' ? 'admin' : (u.role === 'unit_admin' ? 'unit_admin' : 'user'),
+    unitCode: normalizeUnitCode(u.unitCode),
     memberId: u.memberId || '',
     passwordHash: u.passwordHash || DEFAULT_ADMIN_PASSWORD_HASH,
     active: u.active !== false,
@@ -3771,9 +4366,13 @@ function normalizeData(d = {}) {
   });
   users.forEach(u => {
     if (!members.some(m => m.id === u.memberId)) {
-      members.push({ id: u.memberId, name: u.displayName || u.username, role: u.role === 'admin' ? '管理员' : '成员', active: true, createdAt: u.createdAt || now, updatedAt: u.updatedAt || u.createdAt || now, deletedAt: '' });
+      members.push({ id: u.memberId, name: u.displayName || u.username, role: u.role === 'admin' ? '管理员' : u.role === 'unit_admin' ? '单位管理员' : '成员', unitCode: normalizeUnitCode(u.unitCode), active: true, createdAt: u.createdAt || now, updatedAt: u.updatedAt || u.createdAt || now, deletedAt: '' });
     }
   });
+  const units = Array.isArray(d.units) ? d.units.map(x => {
+    const code = normalizeUnitCode(x.code || x.id);
+    return { id: code, code, name: String(x.name || '').trim(), active: x.active !== false, createdAt: x.createdAt || now, updatedAt: x.updatedAt || x.createdAt || now, deletedAt: x.deletedAt || '' };
+  }).filter(x => validUnitCode(x.code)) : [];
   const defaultMemberId = members[0]?.id || base.members[0].id;
   const typeIds = new Set(types.map(t => t.id));
   let records = Array.isArray(d.records) ? d.records.map(r => ({
@@ -3833,7 +4432,7 @@ function normalizeData(d = {}) {
   if (d.typePools && typeof d.typePools === 'object') Object.entries(d.typePools).forEach(([mid, e]) => {
     if (mid && e && Array.isArray(e.ids)) typePools[mid] = { ids: Array.from(new Set(e.ids.filter(x => typeof x === 'string' && x))), updatedAt: String(e.updatedAt || '') };
   });
-  return { version: 10, typePools, performanceManager: normalizeManager(d.performanceManager), registrationCode: d.registrationCode || base.registrationCode || '123456', settings, users, members, types, records, deletedRecords, deletedUsers, deletedMembers, coreSummaries: groups, updatedAt: d.updatedAt || now };
+  return { version: 10, typePools, units, performanceManager: normalizeManager(d.performanceManager), registrationCode: d.registrationCode || base.registrationCode || '123456', settings, users, members, types, records, deletedRecords, deletedUsers, deletedMembers, coreSummaries: groups, updatedAt: d.updatedAt || now };
 }
 function downloadBlob(filename, blob) {
   if (IN_MINIPROGRAM) { showToast('微信小程序内无法直接下载文件，请使用电脑浏览器或 Android 版导出；日报文本汇总可直接复制'); return; }
@@ -3897,6 +4496,42 @@ function orderedTxtSummary(records) {
         || String(a.type.name || '').localeCompare(String(b.type.name || ''), 'zh-CN');
     });
 }
+// ---- 数据工具：取数范围与月份（一级管理员可选单位；二级管理员本单位；普通员工仅本人；均按月）----
+function toolMonth() {
+  const v = document.getElementById('toolMonth')?.value;
+  return /^\d{4}-\d{2}$/.test(v || '') ? v : (window.__toolMonth || window.__selectedMonth || monthStr());
+}
+function toolUnitFilter() {
+  const user = currentUser();
+  if (isUnitAdmin(user)) return normalizeUnitCode(user.unitCode);
+  if (!isSuperAdmin(user)) return 'all';
+  return document.getElementById('toolUnit')?.value || window.__toolUnit || 'all';
+}
+function toolScopeMembers(user = currentUser()) {
+  let list = managedMembers(user);
+  if (isSuperAdmin(user)) {
+    const f = toolUnitFilter();
+    if (f !== 'all') list = list.filter(m => (f === UNIT_NONE ? !memberUnitCode(m.id) : memberUnitCode(m.id) === f));
+  }
+  return list;
+}
+function toolScopeRecords(user = currentUser()) {
+  const month = toolMonth();
+  const ids = new Set(toolScopeMembers(user).map(m => m.id));
+  const allUnits = isSuperAdmin(user) && toolUnitFilter() === 'all';
+  return accessibleRecords(state.records, user).filter(r => r.date && String(r.date).startsWith(month) && (allUnits || ids.has(r.memberId)));
+}
+function toolScopeText(user = currentUser()) {
+  if (isSuperAdmin(user)) { const f = toolUnitFilter(); return f === 'all' ? '全部单位' : (f === UNIT_NONE ? '未分配单位' : unitLabel(f)); }
+  if (isUnitAdmin(user)) return unitLabel(user.unitCode);
+  return `${memberById(user?.memberId)?.name || user?.displayName || user?.username || ''} 的个人数据`;
+}
+function toolUnitTag(user = currentUser()) {
+  if (isSuperAdmin(user)) { const f = toolUnitFilter(); return f === 'all' ? '全部单位' : (f === UNIT_NONE ? '未分配单位' : f); }
+  if (isUnitAdmin(user)) return normalizeUnitCode(user.unitCode);
+  return '个人';
+}
+function toolManagerScope() { return isSuperAdmin() ? 'all' : (isUnitAdmin() ? 'unit' : 'self'); }
 function memberMonthlyTxt(member, month, records) {
   const summary = window.__oneTimeManager ? orderedManagerTxtSummary(records) : orderedTxtSummary(records);
   const name = member?.name || member?.displayName || member?.username || '未命名';
@@ -4017,16 +4652,16 @@ async function exportTxt() {
   if (!(await syncLatestBeforeExport())) return;
   const user = currentUser();
   if (!user) { page = 'auth'; render(); showToast('云端账号数据已更新，请重新登录后导出'); return; }
-  const month = window.__selectedMonth || monthStr();
-  if (isAdmin(user)) {
-    const activeMembers = (state.members || []).filter(m => m.active !== false);
+  const month = toolMonth();
+  if (isManager(user)) {
+    const activeMembers = toolScopeMembers(user).filter(m => m.active !== false);
     const files = activeMembers.map(m => {
       const records = monthRecords(month, m.id);
       return records.length ? { name: `${safeFilename(m.name)}_${month}.txt`, content: '\ufeff' + memberMonthlyTxt(m, month, records) } : null;
     }).filter(Boolean);
     if (!files.length) { showToast(`${month} 暂无可导出的业绩`); return; }
     const zipBlob = zipStoredBlob(files);
-    downloadBlob(`${month}全员业绩TXT.zip`, zipBlob);
+    downloadBlob(`${month}_${safeFilename(toolUnitTag(user))}_业绩TXT.zip`, zipBlob);
     window.__oneTimeManager=false;
     showToast(`导出完成：导出人数 ${files.length}，TXT 文件数 ${files.length}，ZIP 文件大小 ${formatBytes(zipBlob.size)}`);
   } else {
@@ -4166,23 +4801,23 @@ function buildMonthlySummaryXlsx(month, members, types, totals, quickMode = fals
 async function exportMonthlyAllSummaryExcel() {
   if (!requireAuth('请先登录后再导出数据')) return;
   const user = currentUser();
-  if (!isAdmin(user)) { showToast('只有管理员可以导出全员当月汇总'); return; }
+  if (!isManager(user)) { showToast('只有管理员可以导出全员当月汇总'); return; }
   if (!(await syncLatestBeforeExport())) return;
-  const month = window.__selectedMonth || monthStr();
-  const members = (state.members || []).filter(m => m.active !== false).slice().sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'zh-CN'));
+  const month = toolMonth();
+  const members = toolScopeMembers(user).filter(m => m.active !== false).slice().sort((a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'zh-CN'));
   const types = (state.types || []).filter(t => t.active !== false).slice().sort((a, b) => {
     const aGlobal = isGlobalType(a) ? 0 : 1;
     const bGlobal = isGlobalType(b) ? 0 : 1;
     return aGlobal - bGlobal || Number(a.sortOrder || 0) - Number(b.sortOrder || 0) || String(a.name || '').localeCompare(String(b.name || ''), 'zh-CN');
   });
-  const records = validRecords(state.records).filter(r => r.date && r.date.startsWith(month));
+  const records = toolScopeRecords(user);
   const totals = new Map();
   records.forEach(r => {
     const key = `${r.memberId}@@${r.typeId}`;
     totals.set(key, (totals.get(key) || 0) + Number(r.value || 0));
   });
   const xlsxBlob = buildMonthlySummaryXlsx(month, members, types, totals);
-  downloadBlob(`${month}_全员当月业绩汇总.xlsx`, xlsxBlob);
+  downloadBlob(`${month}_${safeFilename(toolUnitTag(user))}_业绩汇总.xlsx`, xlsxBlob);
   const unpricedTypes = types.filter(t => typePrice(t) === null).length;
   showToast(`已导出 XLSX：${members.length} 人，${types.length} 个业绩类型${unpricedTypes ? `，${unpricedTypes} 个未定价类型按0元计算` : ''}`);
 }
@@ -4191,10 +4826,11 @@ function exportExcel() {
   if (!requireAuth('请先登录后再导出数据')) return;
   const user = currentUser();
   const includeAmounts = canViewAnyAmount(user);
-  const records = accessibleRecords(state.records, user).slice().sort((a, b) => (a.memberId || '').localeCompare(b.memberId || '') || (a.typeId || '').localeCompare(b.typeId || '') || (a.date || '').localeCompare(b.date || '') || (a.createdAt || '').localeCompare(b.createdAt || ''));
+  const month = toolMonth();
+  const records = toolScopeRecords(user).slice().sort((a, b) => (a.memberId || '').localeCompare(b.memberId || '') || (a.typeId || '').localeCompare(b.typeId || '') || (a.date || '').localeCompare(b.date || '') || (a.createdAt || '').localeCompare(b.createdAt || ''));
   const summary = typeSummary(records);
   const members = memberSummary(records);
-  const scope = isAdmin(user) ? '全部成员数据' : `${memberById(user.memberId)?.name || user.displayName || user.username} 的个人数据`;
+  const scope = `${month} · ${toolScopeText(user)}`;
   const summaryRows = summary.map(x => `<tr><td>${excelCell(x.type.name)}</td><td>${excelCell(x.type.unit)}</td>${includeAmounts ? `<td class="num">${typePrice(x.type) === null ? '待定价' : typePrice(x.type)}</td>` : ''}<td class="num">${x.value}</td>${includeAmounts ? `<td class="num">${typePrice(x.type) === null ? '待定价' : x.totalPrice}</td>` : ''}<td class="num">${x.count}</td></tr>`).join('') || `<tr><td colspan="${includeAmounts ? 6 : 4}">暂无数据</td></tr>`;
   const memberRows = members.map(x => `<tr><td>${excelCell(x.member.name)}</td><td>${excelCell(x.member.role || '')}</td><td class="num">${x.count}</td><td class="num">${x.typeCount}</td>${includeAmounts ? `<td class="num">${x.totalPrice}</td><td class="num">${x.unpricedCount}</td>` : ''}</tr>`).join('') || `<tr><td colspan="${includeAmounts ? 6 : 4}">暂无数据</td></tr>`;
   const detailRows = records.map((r, i) => {
@@ -4220,13 +4856,14 @@ function exportExcel() {
     <h2>全部明细记录</h2><table><thead><tr><th>序号</th><th>日期</th><th>成员</th><th>岗位</th><th>业绩类型</th><th>本次数值</th><th>单位</th>${includeAmounts ? '<th>单价（元）</th><th>本次总价（元）</th>' : ''}<th>备注</th><th>上传时间</th></tr></thead><tbody>${detailRows}</tbody></table>
     ${grouped || '<h2>按业绩类型分组</h2><p>暂无数据</p>'}
   </body></html>`;
-  downloadFile(`${includeAmounts ? '业绩价格导出' : '业绩数据导出'}_${todayStr()}.xls`, '\ufeff' + html, 'application/vnd.ms-excel;charset=utf-8');
+  downloadFile(`${includeAmounts ? '业绩价格导出' : '业绩数据导出'}_${month}_${safeFilename(toolUnitTag(user))}.xls`, '\ufeff' + html, 'application/vnd.ms-excel;charset=utf-8');
 }
 function exportCsv() {
   if (!requireAuth('请先登录后再导出数据')) return;
   const user = currentUser();
   const includeAmounts = canViewAnyAmount(user);
-  const records = accessibleRecords(state.records, user);
+  const month = toolMonth();
+  const records = toolScopeRecords(user);
   const header = ['日期', '成员', '岗位', '类型', '数值', '单位', ...(includeAmounts ? ['单价（元）', '总价格（元）'] : []), '备注', '上传时间'];
   const rows = records.map(r => {
     const t = typeById(r.typeId) || { name:'已删除类型', unit:'', price:null };
@@ -4235,7 +4872,7 @@ function exportCsv() {
     return [r.date, m.name, m.role || '', t.name, r.value, t.unit, ...(includeAmounts ? [typePrice(t) === null ? '待定价' : typePrice(t), rp === null ? '待定价' : rp] : []), r.remark || '', formatDateTime(r.createdAt)];
   });
   const csv = [header, ...rows].map(row => row.map(v => `"${String(v).replace(/"/g,'""')}"`).join(',')).join('\n');
-  downloadFile(includeAmounts ? 'performance-records-with-price.csv' : 'performance-records.csv', '\ufeff' + csv, 'text/csv;charset=utf-8');
+  downloadFile(`${includeAmounts ? 'performance-records-with-price' : 'performance-records'}_${month}_${safeFilename(toolUnitTag(user))}.csv`, '\ufeff' + csv, 'text/csv;charset=utf-8');
 }
 
 window.openPerformanceEntryFromNotification = () => {
@@ -4262,6 +4899,7 @@ window.addEventListener('online', async () => {
 });
 window.addEventListener('offline', () => saveSyncMeta({ status: 'offline' }));
 document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden' && currentUser() && cloudReady() && syncMeta.pending && !syncInFlight) pushToYunduan(false);
   if (document.visibilityState === 'visible' && currentUser() && cloudReady()) {
     setTimeout(() => syncMeta.pending ? pushToYunduan(false) : pullFromYunduan(false), 350);
   }
